@@ -38,8 +38,8 @@ from nomad_nmr_schema.schema_packages.schema_package import (
 from nomad_parser_magres.parsers.parser import MagresParser
 
 # from nomad_parser_magres.parsers.parser import MagresParser
-from nomad_simulations.schema_packages.atoms_state import AtomsState
 from nomad_simulations.schema_packages.general import Program
+from nomad_simulations.schema_packages.particle_state import AtomState
 from runschema.run import Program as RunSchemaProgram
 from runschema.run import Run as OldRun
 from runschema.system import Atoms as RunSchemaAtoms
@@ -407,7 +407,7 @@ class CCPNCMagresParser(MagresParser):
         logger: 'BoundLogger',
     ) -> None:
         """Parse all NMR quantities and assign them to outputs."""
-        atom_state_class = AtomsState
+        atom_state_class = AtomState
 
         # Create parser context
         parser_context = {
