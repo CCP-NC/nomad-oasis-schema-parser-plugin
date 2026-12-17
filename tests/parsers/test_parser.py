@@ -99,11 +99,12 @@ def test_parser_handles_qe_generated_magres_with_missing_metadata():
     assert program.version == '5.x'
 
 
-def test_normalizer_sets_site_labels():
+def test_normalizer_populates_nested_nmr_sites():
     """
-    Site labels (e.g. 'H_1') are copied from the matched atom's `label` onto
-    the element-resolved isotropy/Vzz entries during normalization. Check
-    they survive both the combined list and the per-element grouping.
+    CCPNCNormalizer populates `results.properties.spectroscopic.nmr_sites` with
+    one correlated per-site NMRSite combining magnetic shielding and EFG
+    invariants, keyed by `site_label`, and preserves any pre-populated
+    `atom_types` tags.
     """
     parser = CCPNCMagresParser()
     archive = EntryArchive()
@@ -113,21 +114,27 @@ def test_normalizer_sets_site_labels():
     parser.parse(magres_path, archive, logger)
 
     normalizer = CCPNCNormalizer()
-    normalizer._populate_element_resolved_magnetic_shielding(archive, logger)
-    normalizer._populate_element_resolved_electric_field_gradient(archive, logger)
+    normalizer._populate_nmr_sites(archive, logger)
 
-    element_resolved = archive.data.element_resolved_nmr_search
+    nmr_sites = archive.results.properties.spectroscopic.nmr_sites
+    assert len(nmr_sites) > 0
 
-    magnetic_shielding = element_resolved.element_resolved_magnetic_shielding
-    combined_labels = [
-        entry.site_label for entry in magnetic_shielding.element_isotropy_list[:3]
+    first_three_labels = [site.site_label for site in nmr_sites[:3]]
+    assert first_three_labels == ['H_1', 'H_2', 'H_3']
+
+    first_site = nmr_sites[0]
+    assert first_site.element == 'H'
+    assert first_site.magnetic_shielding_isotropy is not None
+    assert first_site.magnetic_shielding_anisotropy is not None
+    assert first_site.magnetic_shielding_asymmetry is not None
+    assert first_site.magnetic_shielding_span is not None
+    assert first_site.magnetic_shielding_skew is not None
+    assert first_site.efg_vzz is not None
+    assert first_site.efg_asymmetry is not None
+
+    # Pre-populated atom_types should survive re-normalization
+    first_site.atom_types = ['aromatic_H']
+    normalizer._populate_nmr_sites(archive, logger)
+    assert list(archive.results.properties.spectroscopic.nmr_sites[0].atom_types) == [
+        'aromatic_H'
     ]
-    per_element_labels = [
-        entry.site_label for entry in magnetic_shielding.H_isotropy_list[:3]
-    ]
-    assert combined_labels == ['H_1', 'H_2', 'H_3']
-    assert per_element_labels == ['H_1', 'H_2', 'H_3']
-
-    electric_field_gradient = element_resolved.element_resolved_electric_field_gradient
-    efg_labels = [entry.site_label for entry in electric_field_gradient.H_vzz_list[:3]]
-    assert efg_labels == ['H_1', 'H_2', 'H_3']

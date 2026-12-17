@@ -4,7 +4,13 @@ from typing import TYPE_CHECKING
 from nomad import atomutils
 from nomad.atomutils import Formula
 from nomad.datamodel import EntryArchive
-from nomad.datamodel.results import Relation, System
+from nomad.datamodel.results import (
+    Properties,
+    Relation,
+    Results,
+    SpectroscopicProperties,
+    System,
+)
 from nomad.datamodel.results import Simulation as OldModelSimulation
 from nomad.normalizing import Normalizer
 from nomad.normalizing.common import (
@@ -79,11 +85,9 @@ class CCPNCNormalizer(Normalizer):
                 if not value and topo_value:
                     setattr(archive.results.material, field, topo_value)
 
-        # Populate element-resolved magnetic shielding from normalized outputs
-        self._populate_element_resolved_magnetic_shielding(archive, logger)
-
-        # Populate element-resolved electric field gradient from normalized outputs
-        self._populate_element_resolved_electric_field_gradient(archive, logger)
+        # Populate nested per-site NMR search records under
+        # results.properties.spectroscopic.nmr_sites
+        self._populate_nmr_sites(archive, logger)
 
         # Clear the 'unavailable' fallback set by DFT.normalize() when no XC functional
         # is present in the magres file. Prefer unpopulated over a misleading default.
@@ -101,332 +105,116 @@ class CCPNCNormalizer(Normalizer):
         else:
             logger.info('Metadata already present, skipping ELN synchronization')
 
-    def _process_magnetic_shielding_entry_normalized(
-        self, i, ms, particle_states_ref, logger, ElementIsotropyEntry
-    ):
-        """
-        Process a single magnetic shielding entry using pre-computed isotropy values.
-
-        Args:
-            i: Index of the entry
-            ms: MagneticShielding object with normalized isotropy
-            particle_states_ref: List of particle states for matching entity_ref
-            logger: Logger instance
-            ElementIsotropyEntry: Class for creating isotropy entries
-
-        Returns:
-            ElementIsotropyEntry or None if entry is invalid
-        """
-        entity_ref = getattr(ms, 'entity_ref', None)
-        isotropy = getattr(ms, 'isotropy', None)
-
-        if entity_ref is None:
-            logger.warning(f'Skipping MS entry {i}: missing entity_ref.')
-            return None
-
-        if isotropy is None:
-            logger.warning(f'Skipping MS entry {i}: isotropy not computed.')
-            return None
-
-        atom = next((ps for ps in particle_states_ref if entity_ref is ps), None)
-        if atom is None:
-            logger.warning(
-                f'Skipping MS entry {i}: could not match entity_ref to any '
-                'particle_state.'
-            )
-            return None
-
+    @staticmethod
+    def _build_nmr_site(atom, ms, efg, existing_atom_types, nmr_site_cls):
+        """Build one `NMRSite` record merging MS, EFG, and any atom_types."""
         chemical_symbol = getattr(atom, 'chemical_symbol', None)
         if chemical_symbol is None:
-            logger.warning(f'Skipping MS entry {i}: could not resolve chemical_symbol.')
             return None
 
-        entry = ElementIsotropyEntry()
-        entry.element = chemical_symbol
-        entry.site_label = getattr(atom, 'label', None)
-        entry.isotropy = isotropy
-        return entry
+        site = nmr_site_cls()
+        site.element = chemical_symbol
+        site.site_label = getattr(atom, 'label', None)
+        if site.site_label and site.site_label in existing_atom_types:
+            site.atom_types = existing_atom_types[site.site_label]
 
-    def _group_and_set_isotropies(
-        self, element_isotropy_list, ms_section, isotropy_entry_classes
-    ):
-        """
-        Group isotropy values by element and set element-specific isotropy lists.
-
-        Args:
-            element_isotropy_list: List of ElementIsotropyEntry objects
-            ms_section: ElementResolvedMagneticShielding section to populate
-            isotropy_entry_classes: Dict mapping element symbol to the
-                element-specific IsotropyEntry subclass to use for that list
-        """
-        element_groups = {}
-        for entry in element_isotropy_list:
-            element = entry.element
-            if element not in element_groups:
-                element_groups[element] = []
-            element_groups[element].append((entry.isotropy, entry.site_label))
-
-        for element, isotropies in element_groups.items():
-            attr_name = f'{element}_isotropy_list'
-            if hasattr(ms_section, attr_name):
-                entry_class = isotropy_entry_classes[element]
-                setattr(
-                    ms_section,
-                    attr_name,
-                    [
-                        entry_class(isotropy=iso, site_label=label)
-                        for iso, label in isotropies
-                    ],
-                )
-
-    def _populate_element_resolved_magnetic_shielding(
-        self, archive: EntryArchive, logger
-    ) -> None:
-        """
-        Populate the element_resolved_magnetic_shielding section using
-        pre-computed isotropy values from normalized MagneticShielding objects.
-        """
-        # Validate archive structure
-        if not hasattr(archive.data, 'outputs') or len(archive.data.outputs) == 0:
-            logger.info('No outputs found for element-resolved magnetic shielding.')
-            return
-
-        if (
-            not hasattr(archive.data, 'model_system')
-            or len(archive.data.model_system) == 0
-        ):
-            logger.info(
-                'No model_system found for element-resolved magnetic shielding.'
+        if ms is not None:
+            site.magnetic_shielding_isotropy = getattr(ms, 'isotropy', None)
+            site.magnetic_shielding_anisotropy = getattr(ms, 'anisotropy', None)
+            site.magnetic_shielding_reduced_anisotropy = getattr(
+                ms, 'reduced_anisotropy', None
             )
+            site.magnetic_shielding_asymmetry = getattr(ms, 'asymmetry', None)
+            site.magnetic_shielding_span = getattr(ms, 'span', None)
+            site.magnetic_shielding_skew = getattr(ms, 'skew', None)
+
+        if efg is not None:
+            site.efg_vzz = getattr(efg, 'Vzz', None)
+            site.efg_asymmetry = getattr(efg, 'asymmetry', None)
+
+        return site
+
+    @staticmethod
+    def _get_existing_atom_types(archive: EntryArchive) -> dict[str, list[str]]:
+        """Collect any atom_types already populated on existing nmr_sites."""
+        existing: dict[str, list[str]] = {}
+        spectroscopic = getattr(
+            getattr(archive.results, 'properties', None), 'spectroscopic', None
+        )
+        for prev in getattr(spectroscopic, 'nmr_sites', None) or []:
+            if prev.site_label and prev.atom_types:
+                existing[prev.site_label] = list(prev.atom_types)
+        return existing
+
+    def _populate_nmr_sites(self, archive: EntryArchive, logger) -> None:
+        """Populate `results.properties.spectroscopic.nmr_sites` with one nested
+        `NMRSite` record per atomic site combining magnetic shielding and EFG
+        invariants."""
+        outputs = getattr(archive.data, 'outputs', None) or []
+        model_systems = getattr(archive.data, 'model_system', None) or []
+        if not outputs or not model_systems:
+            logger.info('Missing outputs or model_system for NMR site population.')
             return
 
-        outputs_ref = archive.data.outputs[0]
-        model_system_ref = archive.data.model_system[0]
-        particle_states_ref = getattr(model_system_ref, 'particle_states', None)
-
-        if not particle_states_ref:
+        particle_states = getattr(model_systems[0], 'particle_states', None)
+        if not particle_states:
             logger.warning('No particle_states found in model_system.')
             return
 
-        ms_list = getattr(outputs_ref, 'magnetic_shieldings', None)
-        if not ms_list or len(ms_list) == 0:
-            logger.info('No magnetic_shieldings found in outputs.')
+        ms_list = getattr(outputs[0], 'magnetic_shieldings', None) or []
+        efg_list = getattr(outputs[0], 'electric_field_gradients', None) or []
+        if not ms_list and not efg_list:
+            logger.info('No magnetic_shieldings or electric_field_gradients found.')
             return
 
-        # Import schema classes
+        for tensor_obj in (*ms_list, *efg_list):
+            if hasattr(tensor_obj, 'normalize') and not hasattr(
+                tensor_obj, '_normalized'
+            ):
+                tensor_obj.normalize(archive, logger)
+                tensor_obj._normalized = True
+
+        ms_by_atom = {
+            id(ms.entity_ref): ms
+            for ms in ms_list
+            if getattr(ms, 'entity_ref', None) is not None
+        }
+        efg_by_atom = {
+            id(efg.entity_ref): efg
+            for efg in efg_list
+            if getattr(efg, 'entity_ref', None) is not None
+        }
+
         from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import (
-            ISOTROPY_ENTRY_CLASSES,
-            ElementIsotropyEntry,
-            ElementResolvedMagneticShielding,
-            ElementResolvedNMRSearch,
+            NMRSite,
         )
 
-        # Ensure all magnetic shielding objects are normalized
-        for ms in ms_list:
-            if hasattr(ms, 'normalize') and not hasattr(ms, '_normalized'):
-                ms.normalize(archive, logger)
-                ms._normalized = True
+        existing_atom_types = self._get_existing_atom_types(archive)
+        nmr_sites: list[NMRSite] = []
+        for atom in particle_states:
+            ms = ms_by_atom.get(id(atom))
+            efg = efg_by_atom.get(id(atom))
+            if ms is None and efg is None:
+                continue
+            site = self._build_nmr_site(atom, ms, efg, existing_atom_types, NMRSite)
+            if site is not None:
+                nmr_sites.append(site)
 
-        # Process each magnetic shielding entry
-        element_isotropy_list = [
-            self._process_magnetic_shielding_entry_normalized(
-                i, ms, particle_states_ref, logger, ElementIsotropyEntry
-            )
-            for i, ms in enumerate(ms_list)
-        ]
-        element_isotropy_list = [
-            entry for entry in element_isotropy_list if entry is not None
-        ]
-
-        if not element_isotropy_list:
-            logger.warning('No valid magnetic shielding entries to populate.')
+        if not nmr_sites:
+            logger.warning('No valid NMR site records to populate.')
             return
 
-        # Create element-resolved sections
-        ms_section = ElementResolvedMagneticShielding()
-        self._group_and_set_isotropies(
-            element_isotropy_list, ms_section, ISOTROPY_ENTRY_CLASSES
-        )
-        ms_section.element_isotropy_list = element_isotropy_list
+        if archive.results is None:
+            archive.results = Results()
+        if archive.results.properties is None:
+            archive.results.properties = Properties()
+        if archive.results.properties.spectroscopic is None:
+            archive.results.properties.spectroscopic = SpectroscopicProperties()
 
-        # Get or create element_resolved_nmr_search section
-        if (
-            hasattr(archive.data, 'element_resolved_nmr_search')
-            and archive.data.element_resolved_nmr_search
-        ):
-            element_section = archive.data.element_resolved_nmr_search
-        else:
-            element_section = ElementResolvedNMRSearch()
-            archive.data.element_resolved_nmr_search = element_section
-
-        element_section.element_resolved_magnetic_shielding = ms_section
-
+        archive.results.properties.spectroscopic.nmr_sites = nmr_sites
         logger.info(
-            f'Successfully populated element-resolved magnetic shielding with '
-            f'{len(element_isotropy_list)} entries.'
-        )
-
-    def _process_electric_field_gradient_entry_normalized(
-        self, i, efg, particle_states_ref, logger, ElementVzzEntry
-    ):
-        """
-        Process a single electric field gradient entry using pre-computed Vzz values.
-
-        Args:
-            i: Index of the entry
-            efg: ElectricFieldGradient object with normalized Vzz
-            particle_states_ref: List of particle states for matching entity_ref
-            logger: Logger instance
-            ElementVzzEntry: Class for creating Vzz entries
-
-        Returns:
-            ElementVzzEntry or None if entry is invalid
-        """
-        entity_ref = getattr(efg, 'entity_ref', None)
-        vzz = getattr(efg, 'Vzz', None)
-
-        if entity_ref is None:
-            logger.warning(f'Skipping EFG entry {i}: missing entity_ref.')
-            return None
-
-        if vzz is None:
-            logger.warning(f'Skipping EFG entry {i}: Vzz not computed.')
-            return None
-
-        atom = next((ps for ps in particle_states_ref if entity_ref is ps), None)
-        if atom is None:
-            logger.warning(
-                f'Skipping EFG entry {i}: could not match entity_ref to any '
-                'particle_state.'
-            )
-            return None
-
-        chemical_symbol = getattr(atom, 'chemical_symbol', None)
-        if chemical_symbol is None:
-            logger.warning(
-                f'Skipping EFG entry {i}: could not resolve chemical_symbol.'
-            )
-            return None
-
-        entry = ElementVzzEntry()
-        entry.element = chemical_symbol
-        entry.site_label = getattr(atom, 'label', None)
-        entry.Vzz = vzz
-        return entry
-
-    def _group_and_set_vzz(self, element_vzz_list, efg_section, vzz_entry_classes):
-        """
-        Group Vzz values by element and set element-specific Vzz lists.
-
-        Args:
-            element_vzz_list: List of ElementVzzEntry objects
-            efg_section: ElementResolvedElectricFieldGradient section to populate
-            vzz_entry_classes: Dict mapping element symbol to the
-                element-specific VzzEntry subclass to use for that list
-        """
-        element_groups = {}
-        for entry in element_vzz_list:
-            element = entry.element
-            if element not in element_groups:
-                element_groups[element] = []
-            element_groups[element].append((entry.Vzz, entry.site_label))
-
-        for element, vzz_values in element_groups.items():
-            attr_name = f'{element}_vzz_list'
-            if hasattr(efg_section, attr_name):
-                entry_class = vzz_entry_classes[element]
-                setattr(
-                    efg_section,
-                    attr_name,
-                    [
-                        entry_class(Vzz=vzz, site_label=label)
-                        for vzz, label in vzz_values
-                    ],
-                )
-
-    def _populate_element_resolved_electric_field_gradient(
-        self, archive: EntryArchive, logger
-    ) -> None:
-        """
-        Populate the element_resolved_electric_field_gradient section using
-        pre-computed Vzz values from normalized ElectricFieldGradient objects.
-        """
-        # Validate archive structure
-        if not hasattr(archive.data, 'outputs') or len(archive.data.outputs) == 0:
-            logger.info(
-                'No outputs found for element-resolved electric field gradient.'
-            )
-            return
-
-        if (
-            not hasattr(archive.data, 'model_system')
-            or len(archive.data.model_system) == 0
-        ):
-            logger.info(
-                'No model_system found for element-resolved electric field gradient.'
-            )
-            return
-
-        outputs_ref = archive.data.outputs[0]
-        model_system_ref = archive.data.model_system[0]
-        particle_states_ref = getattr(model_system_ref, 'particle_states', None)
-
-        if not particle_states_ref:
-            logger.warning('No particle_states found in model_system.')
-            return
-
-        efg_list = getattr(outputs_ref, 'electric_field_gradients', None)
-        if not efg_list or len(efg_list) == 0:
-            logger.info('No electric_field_gradients found in outputs.')
-            return
-
-        # Import schema classes
-        from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import (
-            VZZ_ENTRY_CLASSES,
-            ElementResolvedElectricFieldGradient,
-            ElementResolvedNMRSearch,
-            ElementVzzEntry,
-        )
-
-        # Ensure all electric field gradient objects are normalized
-        for efg in efg_list:
-            if hasattr(efg, 'normalize') and not hasattr(efg, '_normalized'):
-                efg.normalize(archive, logger)
-                efg._normalized = True
-
-        # Process each electric field gradient entry
-        element_vzz_list = [
-            self._process_electric_field_gradient_entry_normalized(
-                i, efg, particle_states_ref, logger, ElementVzzEntry
-            )
-            for i, efg in enumerate(efg_list)
-        ]
-        element_vzz_list = [entry for entry in element_vzz_list if entry is not None]
-
-        if not element_vzz_list:
-            logger.warning('No valid electric field gradient entries to populate.')
-            return
-
-        # Create element-resolved sections
-        efg_section = ElementResolvedElectricFieldGradient()
-        self._group_and_set_vzz(element_vzz_list, efg_section, VZZ_ENTRY_CLASSES)
-        efg_section.element_vzz_list = element_vzz_list
-
-        # Get or create element_resolved_nmr_search section
-        if (
-            hasattr(archive.data, 'element_resolved_nmr_search')
-            and archive.data.element_resolved_nmr_search
-        ):
-            element_section = archive.data.element_resolved_nmr_search
-        else:
-            element_section = ElementResolvedNMRSearch()
-            archive.data.element_resolved_nmr_search = element_section
-
-        element_section.element_resolved_electric_field_gradient = efg_section
-
-        logger.info(
-            f'Successfully populated element-resolved electric field gradient with '
-            f'{len(element_vzz_list)} entries.'
+            f'Successfully populated results.properties.spectroscopic.nmr_sites '
+            f'with {len(nmr_sites)} sites.'
         )
 
     def _analyze_symmetry(self, ase_atoms, logger=None):

@@ -1,16 +1,25 @@
 from typing import (
     TYPE_CHECKING,
-    NamedTuple,
 )
 
 if TYPE_CHECKING:
     pass
 
 import numpy as np
-from ase.data import atomic_names, chemical_symbols
 from nomad.config import config
 from nomad.datamodel.data import ArchiveSection
-from nomad.metainfo import JSON, Quantity, Reference, SchemaPackage, Section, SubSection
+from nomad.datamodel.results import (
+    SpectroscopicProperties as BaseSpectroscopicProperties,
+)
+from nomad.metainfo import (
+    JSON,
+    MSection,
+    Quantity,
+    Reference,
+    SchemaPackage,
+    Section,
+    SubSection,
+)
 from nomad.metainfo.elasticsearch_extension import Elasticsearch
 from nomad_simulations.schema_packages.general import Simulation
 from nomad_simulations.schema_packages.model_method import DFT
@@ -171,215 +180,120 @@ class CCPNCMetadata(ArchiveSection):
     publication_record = SubSection(section_def=PublicationRecord)
 
 _SITE_LABEL_DESCRIPTION = (
-    'Atomic site label as it appears in the source magres file, e.g. \'H_1\'.'
+    "Atomic site label as it appears in the source magres file, e.g. 'H_1'."
 )
 
-# `m_def.more.label_quantity` (used by the GUI archive browser to label list
-# items) and `key_quantity` (the backend equivalent, set on the SubSections
-# below) both need to point at `site_label` for site labels to display correctly
 
-# New section for element-resolved magnetic shielding isotropy values
-class ElementIsotropyEntry(ArchiveSection):
-    m_def = Section(label_quantity='site_label')
+class NMRSite(MSection):
+    """Per-site NMR tensor summary indexed as an Elasticsearch nested object
+    under `results.properties.spectroscopic.nmr_sites` for correlated site search."""
 
-    element = Quantity(type=str, description="Element symbol, e.g. 'H', 'C', 'O'.")
-    site_label = Quantity(type=str, description=_SITE_LABEL_DESCRIPTION)
-    isotropy = Quantity(
-        type=float,
-        unit='ppm',
-        a_eln=dict(defaultDisplayUnit='ppm'),
-        description='Shielding isotropy value for an atomic site.'
-    )
-
-
-# New section for element-resolved electric field gradient Vzz values
-class ElementVzzEntry(ArchiveSection):
-    m_def = Section(label_quantity='site_label')
-
-    element = Quantity(type=str, description="Element symbol, e.g. 'H', 'C', 'O'.")
-    site_label = Quantity(type=str, description=_SITE_LABEL_DESCRIPTION)
-    Vzz = Quantity(
-        type=float,
-        unit='a_u_efg',
-        description='Electric field gradient Vzz value for an atomic site.'
-    )
-
-
-class IsotropyEntry(ArchiveSection):
-    m_def = Section(label_quantity='site_label')
-
-    site_label = Quantity(type=str, description=_SITE_LABEL_DESCRIPTION)
-    isotropy = Quantity(
-        type=float,
-        unit='ppm',
-        a_eln=dict(defaultDisplayUnit='ppm'),
-        description='Shielding isotropy value for any element'
-    )
-
-
-class VzzEntry(ArchiveSection):
-    m_def = Section(label_quantity='site_label')
-
-    site_label = Quantity(type=str, description=_SITE_LABEL_DESCRIPTION)
-    Vzz = Quantity(
-        type=float,
-        unit='a_u_efg',
-        description='Electric field gradient Vzz value for any element',
-        a_elasticsearch=Elasticsearch(  # Add this annotation
-            metrics={'min': 'min', 'max': 'max'}  # Enables min/max aggregations
+    m_def = Section(
+        label_quantity='site_label',
+        description=(
+            'Per-site NMR magnetic shielding, electric field gradient invariants, '
+            'and chemical-environment tags.'
         ),
     )
 
-
-# Elements for which per-element magnetic shielding / electric field gradient
-# subsections are exposed below. Kept as a single list so the per-element
-# entry classes and the SubSection declarations that use them stay in sync.
-_NMR_ELEMENT_SYMBOLS = [
-    'Al', 'B', 'Ba', 'Bi', 'Br', 'C', 'Cd', 'Cl', 'Cr', 'Cs', 'Cu', 'F', 'Fe',
-    'Ga', 'H', 'Hf', 'I', 'In', 'La', 'Li', 'Mg', 'N', 'Na', 'O', 'P', 'S',
-    'Sb', 'Sc', 'Se', 'Si', 'Sn', 'Sr', 'Ta', 'Te', 'Ti', 'V', 'Y', 'Zn', 'Zr',
-]
-
-
-def _element_name(symbol: str) -> str:
-    return atomic_names[chemical_symbols.index(symbol)]
-
-
-def _make_isotropy_entry_class(symbol: str) -> type:
-    """Create an IsotropyEntry subclass whose `isotropy` quantity carries an
-    element-specific description, so the search filter tooltip for e.g. the
-    Hydrogen isotropy list reads differently from the Carbon one."""
-    element_name = _element_name(symbol)
-    return type(
-        f'{symbol}IsotropyEntry',
-        (IsotropyEntry,),
-        {
-            '__module__': __name__,
-            # A subclass's auto-generated `m_def` does not inherit the
-            # parent's `label_quantity`, so it must be set again here.
-            'm_def': Section(label_quantity='site_label'),
-            'isotropy': Quantity(
-                type=float,
-                unit='ppm',
-                a_eln=dict(defaultDisplayUnit='ppm'),
-                description=(
-                    f'Isotropic magnetic shielding value for {element_name} '
-                    f'({symbol}) atomic sites.'
-                ),
-            ),
-        },
+    element = Quantity(
+        type=str,
+        description="Chemical element symbol of the atomic site, e.g. 'H', 'C', 'O'.",
+        a_elasticsearch=Elasticsearch(),
     )
-
-
-def _make_vzz_entry_class(symbol: str) -> type:
-    """Create a VzzEntry subclass whose `Vzz` quantity carries an
-    element-specific description, analogous to `_make_isotropy_entry_class`."""
-    element_name = _element_name(symbol)
-    return type(
-        f'{symbol}VzzEntry',
-        (VzzEntry,),
-        {
-            '__module__': __name__,
-            # A subclass's auto-generated `m_def` does not inherit the
-            # parent's `label_quantity`, so it must be set again here.
-            'm_def': Section(label_quantity='site_label'),
-            'Vzz': Quantity(
-                type=float,
-                unit='a_u_efg',
-                description=(
-                    f'Electric field gradient Vzz value for {element_name} '
-                    f'({symbol}) atomic sites.'
-                ),
-                a_elasticsearch=Elasticsearch(
-                    metrics={'min': 'min', 'max': 'max'}
-                ),
-            ),
-        },
+    site_label = Quantity(
+        type=str,
+        description=_SITE_LABEL_DESCRIPTION,
+        a_elasticsearch=Elasticsearch(),
     )
-
-
-ISOTROPY_ENTRY_CLASSES = {
-    symbol: _make_isotropy_entry_class(symbol) for symbol in _NMR_ELEMENT_SYMBOLS
-}
-VZZ_ENTRY_CLASSES = {
-    symbol: _make_vzz_entry_class(symbol) for symbol in _NMR_ELEMENT_SYMBOLS
-}
-
-
-class _GenericEntry(NamedTuple):
-    """The combined (all-elements) list shown alongside the per-element ones."""
-
-    attr_name: str
-    section_def: type
-    description: str
-
-
-class _PerElementEntries(NamedTuple):
-    """Per-element list config. `description_template` takes `{symbol}`."""
-
-    attr_suffix: str
-    classes: dict
-    description_template: str
-
-
-def _make_element_resolved_class(
-    class_name: str, generic: _GenericEntry, per_element: _PerElementEntries
-) -> type:
-    """Build an element-resolved container class (magnetic shielding or EFG)
-    with one SubSection per element in `per_element.classes`, instead of
-    hand-writing one attribute per element.
-    """
-    namespace = {
-        '__module__': __name__,
-        generic.attr_name: SubSection(
-            section_def=generic.section_def,
-            repeats=True,
-            description=generic.description,
-            key_quantity='site_label',
+    atom_types = Quantity(
+        type=str,
+        shape=['*'],
+        description=(
+            'Chemical-environment / atom-type tags assigned to this atomic site '
+            '(e.g. functional groups or ring environments).'
         ),
-    }
-    for symbol, entry_class in per_element.classes.items():
-        namespace[f'{symbol}{per_element.attr_suffix}'] = SubSection(
-            section_def=entry_class,
-            repeats=True,
-            description=per_element.description_template.format(symbol=symbol),
-            key_quantity='site_label',
-        )
-    return type(class_name, (ArchiveSection,), namespace)
-
-
-ElementResolvedMagneticShielding = _make_element_resolved_class(
-    'ElementResolvedMagneticShielding',
-    _GenericEntry(
-        'element_isotropy_list',
-        ElementIsotropyEntry,
-        'List of element/isotropy entries.',
-    ),
-    _PerElementEntries(
-        '_isotropy_list',
-        ISOTROPY_ENTRY_CLASSES,
-        'List of shielding isotropy values for {symbol}',
-    ),
-)
-
-ElementResolvedElectricFieldGradient = _make_element_resolved_class(
-    'ElementResolvedElectricFieldGradient',
-    _GenericEntry(
-        'element_vzz_list', ElementVzzEntry, 'List of element/vzz entries.'
-    ),
-    _PerElementEntries(
-        '_vzz_list', VZZ_ENTRY_CLASSES, 'List of EFG Vzz values for {symbol}'
-    ),
-)
-
-
-class ElementResolvedNMRSearch(ArchiveSection):
-    element_resolved_magnetic_shielding = SubSection(
-        section_def=ElementResolvedMagneticShielding
+        a_elasticsearch=Elasticsearch(),
     )
 
-    element_resolved_electric_field_gradient = SubSection(
-        section_def=ElementResolvedElectricFieldGradient
+    # Magnetic shielding invariants (Haeberlen / Herzfeld-Berger)
+    magnetic_shielding_isotropy = Quantity(
+        type=np.float64,
+        unit='ppm',
+        a_eln=dict(defaultDisplayUnit='ppm'),
+        description='Isotropic magnetic shielding for this atomic site.',
+        a_elasticsearch=Elasticsearch(),
+    )
+    magnetic_shielding_anisotropy = Quantity(
+        type=np.float64,
+        unit='ppm',
+        a_eln=dict(defaultDisplayUnit='ppm'),
+        description=(
+            'Magnetic shielding anisotropy (Haeberlen convention) for this site.'
+        ),
+        a_elasticsearch=Elasticsearch(),
+    )
+    magnetic_shielding_reduced_anisotropy = Quantity(
+        type=np.float64,
+        unit='ppm',
+        a_eln=dict(defaultDisplayUnit='ppm'),
+        description='Reduced magnetic shielding anisotropy for this atomic site.',
+        a_elasticsearch=Elasticsearch(),
+    )
+    magnetic_shielding_asymmetry = Quantity(
+        type=np.float64,
+        unit='dimensionless',
+        description=(
+            'Magnetic shielding asymmetry parameter (eta) for this atomic site.'
+        ),
+        a_elasticsearch=Elasticsearch(),
+    )
+    magnetic_shielding_span = Quantity(
+        type=np.float64,
+        unit='ppm',
+        a_eln=dict(defaultDisplayUnit='ppm'),
+        description='Magnetic shielding span (Omega) for this atomic site.',
+        a_elasticsearch=Elasticsearch(),
+    )
+    magnetic_shielding_skew = Quantity(
+        type=np.float64,
+        unit='dimensionless',
+        description='Magnetic shielding skew (kappa) for this atomic site.',
+        a_elasticsearch=Elasticsearch(),
+    )
+
+    # Electric field gradient invariants
+    efg_vzz = Quantity(
+        type=np.float64,
+        unit='a_u_efg',
+        description=(
+            'Largest principal component (Vzz) of the electric field gradient tensor.'
+        ),
+        a_elasticsearch=Elasticsearch(metrics={'min': 'min', 'max': 'max'}),
+    )
+    efg_asymmetry = Quantity(
+        type=np.float64,
+        unit='dimensionless',
+        description='Quadrupolar asymmetry parameter (eta_Q) of the EFG tensor.',
+        a_elasticsearch=Elasticsearch(),
+    )
+
+
+class SpectroscopicPropertiesExtension(BaseSpectroscopicProperties):
+    """Extend NOMAD's static `results.properties.spectroscopic` section with
+    a nested `nmr_sites` list so Elasticsearch indexes per-site NMR quantities
+    as true `nested` documents."""
+
+    m_def = Section(extends_base_section=True)
+
+    nmr_sites = SubSection(
+        sub_section=NMRSite.m_def,
+        repeats=True,
+        key_quantity='site_label',
+        description=(
+            'Per-site NMR magnetic shielding, EFG, and atom-type search records.'
+        ),
+        a_elasticsearch=Elasticsearch(nested=True),
     )
 
 
@@ -387,9 +301,6 @@ class ElementResolvedNMRSearch(ArchiveSection):
 class CCPNCSimulation(Simulation):
     ccpnc_metadata = SubSection(section_def=CCPNCMetadata)
     model_method = SubSection(sub_section=DFT.m_def, repeats=True)
-
-    # New subsection for element-resolved magnetic shielding
-    element_resolved_nmr_search = SubSection(section_def=ElementResolvedNMRSearch)
 
     # Add reference to the metadata ELN entry
     metadata_eln_reference = Quantity(
