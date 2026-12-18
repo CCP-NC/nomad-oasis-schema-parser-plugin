@@ -768,7 +768,6 @@ class CCPNCMagresParser(MagresParser):
                 f'by the CCPNC magres parser. Found calc_code: "{code}"'
             )
             return
-            return
 
         # Add XC functional mappings to calculation_params for the normalizer
         calculation_params['_xc_functional_type_map'] = self._xc_functional_type_map
@@ -814,3 +813,161 @@ class CCPNCMagresParser(MagresParser):
         self._parse_and_attach_metadata(simulation, calculation_params, archive, logger)
 
         archive.data = simulation
+
+        # If a companion same-stem NMR <stem>.castep exists next to this .magres
+        # file, merge its DFT provenance (SCF, energies, forces, k-points, cutoff,
+        # XC functional, pseudopotentials) directly into this single entry.
+        self._merge_companion_castep_provenance(simulation, archive, logger)
+
+        # Link companion upstream workflows in the same upload (e.g. preceding
+        # GeometryOptimization .castep or separate QE-GIPAW entry) when present.
+        self.link_companion_workflows(logger=logger)
+
+    @staticmethod
+    def _merge_castep_method_settings(
+        target_dft, source_dft, magres_sys
+    ) -> None:
+        from nomad_simulations.schema_packages.basis_set import BasisSetContainer
+        from nomad_simulations.schema_packages.numerical_settings import (
+            KSpace,
+            Pseudopotential,
+        )
+
+        if (
+            getattr(target_dft, 'xc', None) is None
+            and getattr(source_dft, 'xc', None) is not None
+        ):
+            target_dft.xc = source_dft.xc.m_copy(deep=True)
+        if (
+            getattr(target_dft, 'is_spin_polarized', None) is None
+            and getattr(source_dft, 'is_spin_polarized', None) is not None
+        ):
+            target_dft.is_spin_polarized = source_dft.is_spin_polarized
+
+        has_basis = any(
+            isinstance(s, BasisSetContainer)
+            for s in (target_dft.numerical_settings or [])
+        )
+        has_kspace = any(
+            isinstance(s, KSpace) and s.k_mesh
+            for s in (target_dft.numerical_settings or [])
+        )
+        target_states = (
+            list(magres_sys.particle_states) if magres_sys is not None else []
+        )
+        for setting in source_dft.numerical_settings or []:
+            if isinstance(setting, BasisSetContainer) and not has_basis:
+                target_dft.numerical_settings.append(setting.m_copy(deep=True))
+                has_basis = True
+            elif isinstance(setting, KSpace) and not has_kspace:
+                target_dft.numerical_settings.append(setting.m_copy(deep=True))
+                has_kspace = True
+            elif isinstance(setting, Pseudopotential):
+                pp = Pseudopotential(name=setting.name)
+                scope_syms = {
+                    ps.chemical_symbol for ps in (setting.species_scope or [])
+                }
+                matched_states = [
+                    ps for ps in target_states if ps.chemical_symbol in scope_syms
+                ]
+                if matched_states:
+                    pp.species_scope = matched_states
+                target_dft.numerical_settings.append(pp)
+
+    @staticmethod
+    def _merge_castep_outputs(target_out, source_out) -> None:
+        if source_out.scf_steps is not None and target_out.scf_steps is None:
+            target_out.scf_steps = source_out.scf_steps.m_copy(deep=True)
+        for attr in (
+            'total_energies',
+            'total_forces',
+            'electronic_eigenvalues',
+            'electronic_band_structures',
+        ):
+            src_items = getattr(source_out, attr, None) or []
+            dst_list = getattr(target_out, attr, None)
+            if src_items and dst_list is not None and len(dst_list) == 0:
+                for item in src_items:
+                    dst_list.append(item.m_copy(deep=True))
+
+    def _merge_companion_castep_provenance(
+        self,
+        simulation: Simulation,
+        archive: 'EntryArchive',
+        logger: 'BoundLogger',
+    ) -> bool:
+        """Merge DFT provenance from a same-stem NMR `<stem>.castep` file into
+        `simulation` so a single CASTEP NMR run produces one unified NOMAD entry."""
+        from collections import Counter
+
+        stem, _ = os.path.splitext(self.mainfile)
+        castep_path = f'{stem}.castep'
+        if not os.path.isfile(castep_path):
+            return False
+
+        try:
+            from nomad_simulation_parsers.parsers.castep.castep_file_parser import (
+                parse_castep_nmr_provenance,
+            )
+
+            parsed = parse_castep_nmr_provenance(castep_path, logger=logger)
+        except Exception as exc:
+            logger.warning(
+                f'Failed to merge companion CASTEP file {castep_path}: {exc}'
+            )
+            return False
+
+        if parsed is None or not parsed[2]:
+            return False
+
+        castep_sim, castep_wf, _ = parsed
+
+        magres_sys = simulation.model_system[0] if simulation.model_system else None
+        castep_sys = castep_sim.model_system[0] if castep_sim.model_system else None
+        if magres_sys is not None and castep_sys is not None:
+            magres_syms = Counter(
+                ps.chemical_symbol for ps in (magres_sys.particle_states or [])
+            )
+            castep_syms = Counter(
+                ps.chemical_symbol for ps in (castep_sys.particle_states or [])
+            )
+            if magres_syms and castep_syms and magres_syms != castep_syms:
+                logger.warning(
+                    f'Skipping companion {castep_path}: composition mismatch '
+                    f'({dict(castep_syms)} vs {dict(magres_syms)})'
+                )
+                return False
+
+            mass_by_sym = {
+                ps.chemical_symbol: ps.mass
+                for ps in (castep_sys.particle_states or [])
+                if getattr(ps, 'mass', None) is not None
+            }
+            for ps in magres_sys.particle_states or []:
+                if (
+                    getattr(ps, 'mass', None) is None
+                    and ps.chemical_symbol in mass_by_sym
+                ):
+                    ps.mass = mass_by_sym[ps.chemical_symbol]
+
+        if (
+            simulation.program is not None
+            and not simulation.program.version
+            and castep_sim.program is not None
+            and castep_sim.program.version
+        ):
+            simulation.program.version = castep_sim.program.version
+
+        if simulation.model_method and castep_sim.model_method:
+            self._merge_castep_method_settings(
+                simulation.model_method[0], castep_sim.model_method[0], magres_sys
+            )
+
+        if simulation.outputs and castep_sim.outputs:
+            self._merge_castep_outputs(simulation.outputs[0], castep_sim.outputs[0])
+
+        if castep_wf is not None:
+            archive.workflow2 = castep_wf.m_copy(deep=True)
+
+        logger.info(f'Merged companion CASTEP NMR provenance from {castep_path}')
+        return True
