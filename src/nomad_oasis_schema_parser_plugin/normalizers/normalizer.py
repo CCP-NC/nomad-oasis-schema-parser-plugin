@@ -4,7 +4,13 @@ from typing import TYPE_CHECKING
 from nomad import atomutils
 from nomad.atomutils import Formula
 from nomad.datamodel import EntryArchive
-from nomad.datamodel.results import Relation, System
+from nomad.datamodel.results import (
+    Properties,
+    Relation,
+    Results,
+    SpectroscopicProperties,
+    System,
+)
 from nomad.datamodel.results import Simulation as OldModelSimulation
 from nomad.normalizing import Normalizer
 from nomad.normalizing.common import (
@@ -17,14 +23,13 @@ if TYPE_CHECKING:
     pass
 
 
+from nomad_oasis_schema_parser_plugin.schema_packages.metadata_sync_utilities import (
+    create_ccpnc_metadata_from_dict,
+    eln_dict_to_metadata_dict,
+    populate_computed_material_properties,
+)
 from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import (
-    ORCID,
     CCPNCMetadata,
-    CCPNCRecord,
-    ExternalDatabaseReference,
-    FreeTextMetadata,
-    MaterialProperties,
-    PublicationRecord,
 )
 
 
@@ -79,11 +84,9 @@ class CCPNCNormalizer(Normalizer):
                 if not value and topo_value:
                     setattr(archive.results.material, field, topo_value)
 
-        # Populate element-resolved magnetic shielding from normalized outputs
-        self._populate_element_resolved_magnetic_shielding(archive, logger)
-
-        # Populate element-resolved electric field gradient from normalized outputs
-        self._populate_element_resolved_electric_field_gradient(archive, logger)
+        # Populate nested per-site NMR search records under
+        # results.properties.spectroscopic.nmr_sites
+        self._populate_nmr_sites(archive, logger)
 
         # Clear the 'unavailable' fallback set by DFT.normalize() when no XC functional
         # is present in the magres file. Prefer unpopulated over a misleading default.
@@ -91,342 +94,294 @@ class CCPNCNormalizer(Normalizer):
             if getattr(mm, 'jacobs_ladder', None) == 'unavailable':
                 mm.jacobs_ladder = None
 
-        # Only try to sync from ELN if no metadata exists yet
-        if not (
-            hasattr(archive.data, 'ccpnc_metadata')
-            and archive.data.ccpnc_metadata is not None
-        ):
-            logger.info('No metadata found, attempting to synchronize from ELN')
-            self._synchronize_metadata_from_eln(archive, logger)
-        else:
-            logger.info('Metadata already present, skipping ELN synchronization')
-
-    def _process_magnetic_shielding_entry_normalized(
-        self, i, ms, particle_states_ref, logger, ElementIsotropyEntry
-    ):
-        """
-        Process a single magnetic shielding entry using pre-computed isotropy values.
-
-        Args:
-            i: Index of the entry
-            ms: MagneticShielding object with normalized isotropy
-            particle_states_ref: List of particle states for matching entity_ref
-            logger: Logger instance
-            ElementIsotropyEntry: Class for creating isotropy entries
-
-        Returns:
-            ElementIsotropyEntry or None if entry is invalid
-        """
-        entity_ref = getattr(ms, 'entity_ref', None)
-        isotropy = getattr(ms, 'isotropy', None)
-
-        if entity_ref is None:
-            logger.warning(f'Skipping MS entry {i}: missing entity_ref.')
-            return None
-
-        if isotropy is None:
-            logger.warning(f'Skipping MS entry {i}: isotropy not computed.')
-            return None
-
-        atom = next((ps for ps in particle_states_ref if entity_ref is ps), None)
-        if atom is None:
-            logger.warning(
-                f'Skipping MS entry {i}: could not match entity_ref to any '
-                'particle_state.'
+        # Synchronize user-entered metadata from ELN if present, and always ensure
+        # computable material properties (formula, stoichiometry, elements_ratios)
+        # are populated from model_system.
+        self._synchronize_metadata_from_eln(archive, logger)
+        model_systems = getattr(archive.data, 'model_system', None) or []
+        if model_systems:
+            if getattr(archive.data, 'ccpnc_metadata', None) is None:
+                archive.data.ccpnc_metadata = CCPNCMetadata()
+            populate_computed_material_properties(
+                archive.data.ccpnc_metadata, model_systems[0]
             )
+
+        # Best-effort sync of user-chosen CCP-NC license to NOMAD's native
+        # archive.metadata.license (Issue 04).
+        ccpnc_record = getattr(
+            getattr(archive.data, 'ccpnc_metadata', None), 'ccpnc_record', None
+        )
+        chosen_license = getattr(ccpnc_record, 'license', None)
+        if chosen_license and getattr(archive, 'metadata', None) is not None:
+            try:
+                archive.metadata.license = chosen_license
+            except Exception as exc:
+                self.logger.debug(
+                    f'Could not sync license to archive.metadata.license: {exc}'
+                )
+
+    _MIN_CELL_VOLUME = 1e-6
+
+    @staticmethod
+    def _to_magnitude(val, unit: str | None = None) -> float | None:
+        """Convert a pint Quantity or numeric value to a plain float
+        (in `unit` if given)."""
+        if val is None:
             return None
+        if hasattr(val, 'to') and unit is not None:
+            try:
+                return float(val.to(unit).magnitude)
+            except Exception:
+                pass
+        if hasattr(val, 'magnitude'):
+            return float(val.magnitude)
+        return float(val)
+
+    @staticmethod
+    def _get_equivalent_atom_ids(model_system, logger=None) -> list[int] | None:
+        """Return crystallographic equivalent-atom group IDs from spglib, or None
+        if symmetry analysis is not applicable (e.g. non-periodic or missing cell)."""
+        try:
+            import numpy as np
+            import spglib
+            from ase.data import atomic_numbers
+
+            positions = getattr(model_system, 'positions', None)
+            lattice = getattr(model_system, 'lattice_vectors', None)
+            pbc = getattr(model_system, 'periodic_boundary_conditions', None)
+            particle_states = getattr(model_system, 'particle_states', None)
+            if (
+                positions is None
+                or lattice is None
+                or not particle_states
+                or (pbc is not None and not any(pbc))
+            ):
+                return None
+
+            pos_ang = np.asarray(
+                positions.to('angstrom').magnitude
+                if hasattr(positions, 'to')
+                else positions,
+                dtype=float,
+            )
+            cell_ang = np.asarray(
+                lattice.to('angstrom').magnitude
+                if hasattr(lattice, 'to')
+                else lattice,
+                dtype=float,
+            )
+            if (
+                cell_ang.shape != (3, 3)
+                or abs(np.linalg.det(cell_ang)) < CCPNCNormalizer._MIN_CELL_VOLUME
+            ):
+                return None
+
+            numbers = [
+                atomic_numbers.get(getattr(a, 'chemical_symbol', ''), 0)
+                for a in particle_states
+            ]
+            if any(z == 0 for z in numbers) or len(numbers) != len(pos_ang):
+                return None
+
+            scaled_pos = np.linalg.solve(cell_ang.T, pos_ang.T).T
+            dataset = spglib.get_symmetry_dataset(
+                (cell_ang, scaled_pos, numbers), symprec=1e-2
+            )
+            if dataset is None:
+                return None
+            equiv = (
+                dataset.equivalent_atoms
+                if hasattr(dataset, 'equivalent_atoms')
+                else dataset['equivalent_atoms']
+            )
+            return [int(x) for x in equiv]
+        except Exception as exc:
+            if logger is not None:
+                logger.debug(f'Skipping NMR site symmetry deduplication: {exc}')
+            return None
+
+    @classmethod
+    def _sites_nmr_equivalent(cls, s1, s2) -> bool:
+        """Check whether two `NMRSite` records agree in element, atom_types, and
+        NMR tensor invariants within tight numerical tolerances."""
+        if s1.element != s2.element:
+            return False
+        if list(s1.atom_types or []) != list(s2.atom_types or []):
+            return False
+
+        checks = (
+            ('magnetic_shielding_isotropy', 'ppm', 0.05),
+            ('magnetic_shielding_span', 'ppm', 0.1),
+            ('efg_vzz', 'a_u_efg', 1e-3),
+            ('efg_asymmetry', None, 1e-2),
+        )
+        for attr, unit, tol in checks:
+            v1 = cls._to_magnitude(getattr(s1, attr, None), unit)
+            v2 = cls._to_magnitude(getattr(s2, attr, None), unit)
+            if (v1 is None) != (v2 is None):
+                return False
+            if v1 is not None and v2 is not None and abs(v1 - v2) > tol:
+                return False
+        return True
+
+    @classmethod
+    def _build_nmr_site(cls, atom, atom_index: int, ms, efg, existing_atom_types):
+        """Build one `NMRSite` record merging MS, EFG, default Cq,
+        and any atom_types."""
+        from nomad.units import ureg
+
+        from nomad_oasis_schema_parser_plugin.normalizers.nmr_isotopes import (
+            compute_default_cq_mhz,
+        )
+        from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import (
+            NMRSite,
+        )
 
         chemical_symbol = getattr(atom, 'chemical_symbol', None)
         if chemical_symbol is None:
-            logger.warning(f'Skipping MS entry {i}: could not resolve chemical_symbol.')
             return None
 
-        entry = ElementIsotropyEntry()
-        entry.element = chemical_symbol
-        entry.site_label = getattr(atom, 'label', None)
-        entry.isotropy = isotropy
-        return entry
+        site = NMRSite()
+        site.element = chemical_symbol
+        site.site_label = getattr(atom, 'label', None)
+        site.atom_index = atom_index
+        site.equivalent_atom_indices = [atom_index]
+        site.multiplicity = 1
+        if site.site_label and site.site_label in existing_atom_types:
+            site.atom_types = existing_atom_types[site.site_label]
 
-    def _group_and_set_isotropies(
-        self, element_isotropy_list, ms_section, isotropy_entry_classes
-    ):
-        """
-        Group isotropy values by element and set element-specific isotropy lists.
-
-        Args:
-            element_isotropy_list: List of ElementIsotropyEntry objects
-            ms_section: ElementResolvedMagneticShielding section to populate
-            isotropy_entry_classes: Dict mapping element symbol to the
-                element-specific IsotropyEntry subclass to use for that list
-        """
-        element_groups = {}
-        for entry in element_isotropy_list:
-            element = entry.element
-            if element not in element_groups:
-                element_groups[element] = []
-            element_groups[element].append((entry.isotropy, entry.site_label))
-
-        for element, isotropies in element_groups.items():
-            attr_name = f'{element}_isotropy_list'
-            if hasattr(ms_section, attr_name):
-                entry_class = isotropy_entry_classes[element]
-                setattr(
-                    ms_section,
-                    attr_name,
-                    [
-                        entry_class(isotropy=iso, site_label=label)
-                        for iso, label in isotropies
-                    ],
-                )
-
-    def _populate_element_resolved_magnetic_shielding(
-        self, archive: EntryArchive, logger
-    ) -> None:
-        """
-        Populate the element_resolved_magnetic_shielding section using
-        pre-computed isotropy values from normalized MagneticShielding objects.
-        """
-        # Validate archive structure
-        if not hasattr(archive.data, 'outputs') or len(archive.data.outputs) == 0:
-            logger.info('No outputs found for element-resolved magnetic shielding.')
-            return
-
-        if (
-            not hasattr(archive.data, 'model_system')
-            or len(archive.data.model_system) == 0
-        ):
-            logger.info(
-                'No model_system found for element-resolved magnetic shielding.'
+        if ms is not None:
+            site.magnetic_shielding_isotropy = getattr(ms, 'isotropy', None)
+            site.magnetic_shielding_anisotropy = getattr(ms, 'anisotropy', None)
+            site.magnetic_shielding_reduced_anisotropy = getattr(
+                ms, 'reduced_anisotropy', None
             )
+            site.magnetic_shielding_asymmetry = getattr(ms, 'asymmetry', None)
+            site.magnetic_shielding_span = getattr(ms, 'span', None)
+            site.magnetic_shielding_skew = getattr(ms, 'skew', None)
+
+        if efg is not None:
+            vzz = getattr(efg, 'Vzz', None)
+            site.efg_vzz = vzz
+            site.efg_asymmetry = getattr(efg, 'asymmetry', None)
+            vzz_au = cls._to_magnitude(vzz, 'a_u_efg')
+            cq_result = compute_default_cq_mhz(chemical_symbol, vzz_au)
+            if cq_result is not None:
+                cq_mhz, iso_label = cq_result
+                site.efg_cq = cq_mhz * ureg('MHz')
+                site.efg_cq_isotope = iso_label
+
+        return site
+
+    @staticmethod
+    def _get_existing_atom_types(archive: EntryArchive) -> dict[str, list[str]]:
+        """Collect any atom_types already populated on existing nmr_sites."""
+        existing: dict[str, list[str]] = {}
+        spectroscopic = getattr(
+            getattr(archive.results, 'properties', None), 'spectroscopic', None
+        )
+        for prev in getattr(spectroscopic, 'nmr_sites', None) or []:
+            if prev.site_label and prev.atom_types:
+                existing[prev.site_label] = list(prev.atom_types)
+        return existing
+
+    @classmethod
+    def _group_equivalent_sites(cls, raw_sites):
+        """Group sites by crystallographic equivalence class, sub-splitting
+        whenever NMR tensors differ."""
+        grouped_by_eq: dict[int, list[list[tuple[int, object]]]] = {}
+        for idx, eq_id, site in raw_sites:
+            clusters = grouped_by_eq.setdefault(eq_id, [])
+            placed = False
+            for cluster in clusters:
+                if cls._sites_nmr_equivalent(cluster[0][1], site):
+                    cluster.append((idx, site))
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([(idx, site)])
+
+        nmr_sites = []
+        for clusters in grouped_by_eq.values():
+            for cluster in clusters:
+                rep_idx, rep_site = cluster[0]
+                indices = [i for i, _ in cluster]
+                rep_site.atom_index = rep_idx
+                rep_site.equivalent_atom_indices = indices
+                rep_site.multiplicity = len(indices)
+                nmr_sites.append(rep_site)
+        return nmr_sites
+
+    def _populate_nmr_sites(self, archive: EntryArchive, logger) -> None:
+        """Populate `results.properties.spectroscopic.nmr_sites` with one nested
+        `NMRSite` record per symmetry- and NMR-inequivalent atomic site combining
+        magnetic shielding, EFG invariants, default-isotope Cq, and multiplicity."""
+        outputs = getattr(archive.data, 'outputs', None) or []
+        model_systems = getattr(archive.data, 'model_system', None) or []
+        if not outputs or not model_systems:
+            logger.info('Missing outputs or model_system for NMR site population.')
             return
 
-        outputs_ref = archive.data.outputs[0]
-        model_system_ref = archive.data.model_system[0]
-        particle_states_ref = getattr(model_system_ref, 'particle_states', None)
-
-        if not particle_states_ref:
+        particle_states = getattr(model_systems[0], 'particle_states', None)
+        if not particle_states:
             logger.warning('No particle_states found in model_system.')
             return
 
-        ms_list = getattr(outputs_ref, 'magnetic_shieldings', None)
-        if not ms_list or len(ms_list) == 0:
-            logger.info('No magnetic_shieldings found in outputs.')
+        ms_list = getattr(outputs[0], 'magnetic_shieldings', None) or []
+        efg_list = getattr(outputs[0], 'electric_field_gradients', None) or []
+        if not ms_list and not efg_list:
+            logger.info('No magnetic_shieldings or electric_field_gradients found.')
             return
 
-        # Import schema classes
-        from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import (
-            ISOTROPY_ENTRY_CLASSES,
-            ElementIsotropyEntry,
-            ElementResolvedMagneticShielding,
-            ElementResolvedNMRSearch,
-        )
+        for tensor_obj in (*ms_list, *efg_list):
+            if hasattr(tensor_obj, 'normalize') and not hasattr(
+                tensor_obj, '_normalized'
+            ):
+                tensor_obj.normalize(archive, logger)
+                tensor_obj._normalized = True
 
-        # Ensure all magnetic shielding objects are normalized
-        for ms in ms_list:
-            if hasattr(ms, 'normalize') and not hasattr(ms, '_normalized'):
-                ms.normalize(archive, logger)
-                ms._normalized = True
+        ms_by_atom = {
+            id(ms.entity_ref): ms
+            for ms in ms_list
+            if getattr(ms, 'entity_ref', None) is not None
+        }
+        efg_by_atom = {
+            id(efg.entity_ref): efg
+            for efg in efg_list
+            if getattr(efg, 'entity_ref', None) is not None
+        }
 
-        # Process each magnetic shielding entry
-        element_isotropy_list = [
-            self._process_magnetic_shielding_entry_normalized(
-                i, ms, particle_states_ref, logger, ElementIsotropyEntry
-            )
-            for i, ms in enumerate(ms_list)
-        ]
-        element_isotropy_list = [
-            entry for entry in element_isotropy_list if entry is not None
-        ]
+        existing_atom_types = self._get_existing_atom_types(archive)
+        equiv_ids = self._get_equivalent_atom_ids(model_systems[0], logger=logger)
 
-        if not element_isotropy_list:
-            logger.warning('No valid magnetic shielding entries to populate.')
+        raw_sites = []
+        for idx, atom in enumerate(particle_states):
+            ms = ms_by_atom.get(id(atom))
+            efg = efg_by_atom.get(id(atom))
+            if ms is None and efg is None:
+                continue
+            site = self._build_nmr_site(atom, idx, ms, efg, existing_atom_types)
+            if site is not None:
+                eq_id = equiv_ids[idx] if equiv_ids is not None else idx
+                raw_sites.append((idx, eq_id, site))
+
+        if not raw_sites:
+            logger.warning('No valid NMR site records to populate.')
             return
 
-        # Create element-resolved sections
-        ms_section = ElementResolvedMagneticShielding()
-        self._group_and_set_isotropies(
-            element_isotropy_list, ms_section, ISOTROPY_ENTRY_CLASSES
-        )
-        ms_section.element_isotropy_list = element_isotropy_list
+        nmr_sites = self._group_equivalent_sites(raw_sites)
 
-        # Get or create element_resolved_nmr_search section
-        if (
-            hasattr(archive.data, 'element_resolved_nmr_search')
-            and archive.data.element_resolved_nmr_search
-        ):
-            element_section = archive.data.element_resolved_nmr_search
-        else:
-            element_section = ElementResolvedNMRSearch()
-            archive.data.element_resolved_nmr_search = element_section
+        if archive.results is None:
+            archive.results = Results()
+        if archive.results.properties is None:
+            archive.results.properties = Properties()
+        if archive.results.properties.spectroscopic is None:
+            archive.results.properties.spectroscopic = SpectroscopicProperties()
 
-        element_section.element_resolved_magnetic_shielding = ms_section
-
+        archive.results.properties.spectroscopic.nmr_sites = nmr_sites
         logger.info(
-            f'Successfully populated element-resolved magnetic shielding with '
-            f'{len(element_isotropy_list)} entries.'
-        )
-
-    def _process_electric_field_gradient_entry_normalized(
-        self, i, efg, particle_states_ref, logger, ElementVzzEntry
-    ):
-        """
-        Process a single electric field gradient entry using pre-computed Vzz values.
-
-        Args:
-            i: Index of the entry
-            efg: ElectricFieldGradient object with normalized Vzz
-            particle_states_ref: List of particle states for matching entity_ref
-            logger: Logger instance
-            ElementVzzEntry: Class for creating Vzz entries
-
-        Returns:
-            ElementVzzEntry or None if entry is invalid
-        """
-        entity_ref = getattr(efg, 'entity_ref', None)
-        vzz = getattr(efg, 'Vzz', None)
-
-        if entity_ref is None:
-            logger.warning(f'Skipping EFG entry {i}: missing entity_ref.')
-            return None
-
-        if vzz is None:
-            logger.warning(f'Skipping EFG entry {i}: Vzz not computed.')
-            return None
-
-        atom = next((ps for ps in particle_states_ref if entity_ref is ps), None)
-        if atom is None:
-            logger.warning(
-                f'Skipping EFG entry {i}: could not match entity_ref to any '
-                'particle_state.'
-            )
-            return None
-
-        chemical_symbol = getattr(atom, 'chemical_symbol', None)
-        if chemical_symbol is None:
-            logger.warning(
-                f'Skipping EFG entry {i}: could not resolve chemical_symbol.'
-            )
-            return None
-
-        entry = ElementVzzEntry()
-        entry.element = chemical_symbol
-        entry.site_label = getattr(atom, 'label', None)
-        entry.Vzz = vzz
-        return entry
-
-    def _group_and_set_vzz(self, element_vzz_list, efg_section, vzz_entry_classes):
-        """
-        Group Vzz values by element and set element-specific Vzz lists.
-
-        Args:
-            element_vzz_list: List of ElementVzzEntry objects
-            efg_section: ElementResolvedElectricFieldGradient section to populate
-            vzz_entry_classes: Dict mapping element symbol to the
-                element-specific VzzEntry subclass to use for that list
-        """
-        element_groups = {}
-        for entry in element_vzz_list:
-            element = entry.element
-            if element not in element_groups:
-                element_groups[element] = []
-            element_groups[element].append((entry.Vzz, entry.site_label))
-
-        for element, vzz_values in element_groups.items():
-            attr_name = f'{element}_vzz_list'
-            if hasattr(efg_section, attr_name):
-                entry_class = vzz_entry_classes[element]
-                setattr(
-                    efg_section,
-                    attr_name,
-                    [
-                        entry_class(Vzz=vzz, site_label=label)
-                        for vzz, label in vzz_values
-                    ],
-                )
-
-    def _populate_element_resolved_electric_field_gradient(
-        self, archive: EntryArchive, logger
-    ) -> None:
-        """
-        Populate the element_resolved_electric_field_gradient section using
-        pre-computed Vzz values from normalized ElectricFieldGradient objects.
-        """
-        # Validate archive structure
-        if not hasattr(archive.data, 'outputs') or len(archive.data.outputs) == 0:
-            logger.info(
-                'No outputs found for element-resolved electric field gradient.'
-            )
-            return
-
-        if (
-            not hasattr(archive.data, 'model_system')
-            or len(archive.data.model_system) == 0
-        ):
-            logger.info(
-                'No model_system found for element-resolved electric field gradient.'
-            )
-            return
-
-        outputs_ref = archive.data.outputs[0]
-        model_system_ref = archive.data.model_system[0]
-        particle_states_ref = getattr(model_system_ref, 'particle_states', None)
-
-        if not particle_states_ref:
-            logger.warning('No particle_states found in model_system.')
-            return
-
-        efg_list = getattr(outputs_ref, 'electric_field_gradients', None)
-        if not efg_list or len(efg_list) == 0:
-            logger.info('No electric_field_gradients found in outputs.')
-            return
-
-        # Import schema classes
-        from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import (
-            VZZ_ENTRY_CLASSES,
-            ElementResolvedElectricFieldGradient,
-            ElementResolvedNMRSearch,
-            ElementVzzEntry,
-        )
-
-        # Ensure all electric field gradient objects are normalized
-        for efg in efg_list:
-            if hasattr(efg, 'normalize') and not hasattr(efg, '_normalized'):
-                efg.normalize(archive, logger)
-                efg._normalized = True
-
-        # Process each electric field gradient entry
-        element_vzz_list = [
-            self._process_electric_field_gradient_entry_normalized(
-                i, efg, particle_states_ref, logger, ElementVzzEntry
-            )
-            for i, efg in enumerate(efg_list)
-        ]
-        element_vzz_list = [entry for entry in element_vzz_list if entry is not None]
-
-        if not element_vzz_list:
-            logger.warning('No valid electric field gradient entries to populate.')
-            return
-
-        # Create element-resolved sections
-        efg_section = ElementResolvedElectricFieldGradient()
-        self._group_and_set_vzz(element_vzz_list, efg_section, VZZ_ENTRY_CLASSES)
-        efg_section.element_vzz_list = element_vzz_list
-
-        # Get or create element_resolved_nmr_search section
-        if (
-            hasattr(archive.data, 'element_resolved_nmr_search')
-            and archive.data.element_resolved_nmr_search
-        ):
-            element_section = archive.data.element_resolved_nmr_search
-        else:
-            element_section = ElementResolvedNMRSearch()
-            archive.data.element_resolved_nmr_search = element_section
-
-        element_section.element_resolved_electric_field_gradient = efg_section
-
-        logger.info(
-            f'Successfully populated element-resolved electric field gradient with '
-            f'{len(element_vzz_list)} entries.'
+            f'Successfully populated results.properties.spectroscopic.nmr_sites '
+            f'with {len(nmr_sites)} unique sites (from {len(raw_sites)} atoms).'
         )
 
     def _analyze_symmetry(self, ase_atoms, logger=None):
@@ -652,176 +607,75 @@ class CCPNCNormalizer(Normalizer):
         self, archive: EntryArchive, logger=None
     ) -> bool:
         """
-        Synchronize metadata from ELN entry if it exists and no metadata is already
-        present.
-        Maps ELN level fields to hierarchical CCPNCMetadata structure.
-
-        Returns:
-            bool: True if metadata was successfully synchronized, False otherwise
+        Synchronize metadata from an associated ELN archive using the single
+        consolidated `eln_dict_to_metadata_dict` + `create_ccpnc_metadata_from_dict`
+        pipeline. Checks per-entry `<stem>_metadata.archive.json` before shared
+        `metadata.archive.json`.
         """
-
-        # Helper function
-        def update_field(parent_obj, parent_class, field_name, new_value, display_name):
-            """Helper to update a field with logging"""
-            if not new_value:  # Skip empty strings and None
-                return parent_obj
-
-            # Initialise parent if needed
-            if not parent_obj:
-                parent_obj = parent_class()
-
-            old_value = getattr(parent_obj, field_name, None)
-            if old_value != new_value:
-                setattr(parent_obj, field_name, new_value)
-
-            return parent_obj
-
-        # Check if metadata already exists (from JSON or CSV parsing)
-        if (
-            hasattr(archive.data, 'ccpnc_metadata')
-            and archive.data.ccpnc_metadata is not None
-        ):
-            logger.info(
-                'Metadata already exists from JSON/CSV parsing, '
-                'skipping ELN synchronization'
-            )
-            return True
-
-        # Check if ELN reference exists
         if (
             not hasattr(archive.data, 'metadata_eln_reference')
             or archive.data.metadata_eln_reference is None
         ):
-            logger.info('No ELN reference found, skipping metadata synchronization')
             return False
 
-        metadata_file = 'metadata.archive.json'
+        if not hasattr(archive.m_context, 'raw_file'):
+            return False
 
-        try:
-            with archive.m_context.raw_file(metadata_file, 'r') as f:
-                metadata_data = json.load(f)
+        import os
 
-            # Extract the ELN data and convert to CCPNCMetadata
-            eln_data = metadata_data.get('data', {})
-            # Check if there's any ELN data at all
-            if not eln_data:
-                self.logger.warning('No ELN data found in metadata file')
+        mainfile = getattr(getattr(archive, 'metadata', None), 'mainfile', None) or ''
+        stem = os.path.splitext(mainfile)[0] if mainfile else ''
+        candidate_files = []
+        if stem:
+            candidate_files.append(f'{stem}_metadata.archive.json')
+        if mainfile and os.path.dirname(mainfile):
+            candidate_files.append(
+                os.path.join(os.path.dirname(mainfile), 'metadata.archive.json')
+            )
+        candidate_files.append('metadata.archive.json')
+
+        eln_data = None
+        for metadata_file in candidate_files:
+            try:
+                with archive.m_context.raw_file(metadata_file, 'r') as f:
+                    metadata_data = json.load(f)
+                candidate_data = metadata_data.get('data', {})
+                if isinstance(candidate_data, dict) and candidate_data:
+                    eln_data = candidate_data
+                    break
+            except (FileNotFoundError, KeyError):
+                continue
+            except Exception as e:
+                self.logger.error(f'Error reading ELN {metadata_file}: {e}')
                 return False
 
-            # Check if any relevant fields exist in the ELN data
-            relevant_fields = [
-                'chemical_name',
-                'orcid_id',
-                'license',
-                'doi',
-                'external_database_name',
-                'external_database_name_other',
-                'external_database_reference_code',
-                'structural_descriptor_notes',
-                'uploader_author_notes',
-            ]
+        if not eln_data:
+            return False
 
-            has_relevant_data = any(eln_data.get(field) for field in relevant_fields)
-            if not has_relevant_data:
-                self.logger.warning('No relevant CCPNC metadata fields found in ELN')
-                return False
+        relevant_fields = (
+            'chemical_name',
+            'orcid_id',
+            'license',
+            'doi',
+            'external_database_name',
+            'external_database_name_other',
+            'external_database_reference_code',
+            'structural_descriptor_notes',
+            'uploader_author_notes',
+        )
+        if not any(eln_data.get(field) for field in relevant_fields):
+            return False
 
-            # Extract ELN DATA
-            simulation = archive.data
+        metadata_dict = eln_dict_to_metadata_dict(eln_data)
+        synced = create_ccpnc_metadata_from_dict(
+            metadata_dict,
+            getattr(archive, '_ccpnc_calculation_params', None) or {},
+            logger or self.logger,
+        )
+        model_systems = getattr(archive.data, 'model_system', None) or []
+        if model_systems:
+            populate_computed_material_properties(synced, model_systems[0])
 
-            # Initialize ccpnc_metadata if needed
-            if not simulation.ccpnc_metadata:
-                simulation.ccpnc_metadata = CCPNCMetadata()
-
-            # Material Properties mapping
-            simulation.ccpnc_metadata.material_properties = update_field(
-                simulation.ccpnc_metadata.material_properties,
-                MaterialProperties,
-                'chemical_name',
-                eln_data.get('chemical_name'),
-                'Chemical Name',
-            )
-
-            # ORCID mapping
-            simulation.ccpnc_metadata.orcid = update_field(
-                simulation.ccpnc_metadata.orcid,
-                ORCID,
-                'orcid_id',
-                eln_data.get('orcid_id'),
-                'ORCID ID',
-            )
-
-            # License mapping
-            simulation.ccpnc_metadata.ccpnc_record = update_field(
-                simulation.ccpnc_metadata.ccpnc_record,
-                CCPNCRecord,
-                'license',
-                eln_data.get('license'),
-                'License',
-            )
-
-            # Publication DOI mapping
-            simulation.ccpnc_metadata.publication_record = update_field(
-                simulation.ccpnc_metadata.publication_record,
-                PublicationRecord,
-                'doi',
-                eln_data.get('doi'),
-                'Publication DOI',
-            )
-
-            # External Database Reference mapping
-            simulation.ccpnc_metadata.external_database_reference = update_field(
-                simulation.ccpnc_metadata.external_database_reference,
-                ExternalDatabaseReference,
-                'external_database_name',
-                eln_data.get('external_database_name'),
-                'External Database Name',
-            )
-
-            simulation.ccpnc_metadata.external_database_reference = update_field(
-                simulation.ccpnc_metadata.external_database_reference,
-                ExternalDatabaseReference,
-                'external_database_name_other',
-                eln_data.get('external_database_name_other'),
-                'Other External Database Name',
-            )
-
-            simulation.ccpnc_metadata.external_database_reference = update_field(
-                simulation.ccpnc_metadata.external_database_reference,
-                ExternalDatabaseReference,
-                'external_database_reference_code',
-                eln_data.get('external_database_reference_code'),
-                'External Database Reference Code',
-            )
-
-            # Free Text Metadata mapping
-            simulation.ccpnc_metadata.free_text_metadata = update_field(
-                simulation.ccpnc_metadata.free_text_metadata,
-                FreeTextMetadata,
-                'structural_descriptor_notes',
-                eln_data.get('structural_descriptor_notes'),
-                'Additonal structural descriptors',
-            )
-
-            simulation.ccpnc_metadata.free_text_metadata = update_field(
-                simulation.ccpnc_metadata.free_text_metadata,
-                FreeTextMetadata,
-                'uploader_author_notes',
-                eln_data.get('uploader_author_notes'),
-                "Author's Notes",
-            )
-
-            self.logger.info('Successfully synchronized metadata from ELN')
-            return True
-
-        except KeyError:
-            self.logger.error(
-                'No ELN metadata file found, which is expected when metadata '
-                'comes from JSON/CSV'
-            )
-        except Exception as e:
-            self.logger.error(f'Error: {e}')
-            import traceback
-
-            self.logger.error(traceback.format_exc())
-        return False
+        archive.data.ccpnc_metadata = synced
+        self.logger.info('Successfully synchronized metadata from ELN')
+        return True

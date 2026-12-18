@@ -38,8 +38,8 @@ from nomad_nmr_schema.schema_packages.schema_package import (
 from nomad_parser_magres.parsers.parser import MagresParser
 
 # from nomad_parser_magres.parsers.parser import MagresParser
-from nomad_simulations.schema_packages.atoms_state import AtomsState
 from nomad_simulations.schema_packages.general import Program
+from nomad_simulations.schema_packages.particle_state import AtomState
 from runschema.run import Program as RunSchemaProgram
 from runschema.run import Run as OldRun
 from runschema.system import Atoms as RunSchemaAtoms
@@ -56,6 +56,8 @@ from nomad_oasis_schema_parser_plugin.schema_packages.eln_metadata import (
 )
 from nomad_oasis_schema_parser_plugin.schema_packages.metadata_sync_utilities import (
     create_ccpnc_metadata_from_dict,
+    eln_dict_to_metadata_dict,
+    populate_computed_material_properties,
 )
 from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import (
     CCPNCMetadata,
@@ -186,20 +188,54 @@ class CCPNCMagresParser(MagresParser):
             metadata_dict, calculation_params, logger
         )
 
+    def _get_mainfile_relative(self, archive: 'EntryArchive') -> str:
+        """Return the upload-relative path of the current mainfile, falling back
+        to basename when metadata.mainfile is unavailable (e.g. unit tests)."""
+        rel = getattr(getattr(archive, 'metadata', None), 'mainfile', None)
+        return rel if rel else self.basename
+
+    @staticmethod
+    def _infer_author_orcid(archive: 'EntryArchive') -> str | None:
+        """Infer uploader/main-author ORCID from archive metadata if available."""
+        meta = getattr(archive, 'metadata', None)
+        main_author = getattr(meta, 'main_author', None)
+        if main_author is None:
+            return None
+        for attr in ('orcid', 'orcid_id'):
+            val = getattr(main_author, attr, None)
+            if val:
+                return str(val)
+        return None
+
     def create_metadata_eln(
         self,
         archive: 'EntryArchive',
         logger: 'BoundLogger',
-    ) -> None:
+        linked_mainfiles: list[str] | None = None,
+        file_name: str = 'metadata.archive.json',
+    ) -> str | None:
         """
-        Create a separate metadata.archive.json ELN entry if no metadata files exist.
+        Create an editable CCPNCMetadataELN archive (`metadata.archive.json` by
+        default, or `<stem>_metadata.archive.json` for per-entry ELNs) pre-filled
+        with upload-relative paths, default license, and author ORCID if available.
         """
         try:
-            # Create the ELN with initialized CCPNC metadata subsection
+            mainfile_rel = self._get_mainfile_relative(archive)
+            targets = list(linked_mainfiles) if linked_mainfiles else [mainfile_rel]
+
             eln_entry = CCPNCMetadataELN()
-            # Store reference to the main magres file
-            eln_entry.main_entry = self.basename
-            logger.info(f'Creating ELN for main entry: {self.basename}')
+            eln_entry.main_entry = targets[0]
+            eln_entry.main_entries = targets
+            eln_entry.license = 'CC BY 4.0'
+
+            inferred_orcid = self._infer_author_orcid(archive)
+            if inferred_orcid:
+                eln_entry.orcid_id = inferred_orcid
+
+            logger.info(
+                f'Creating ELN {file_name} linked to {len(targets)} mainfile(s): '
+                f'{targets[0]}'
+            )
 
         except Exception as e:
             logger.error(f'Metadata object creation failed: {e}')
@@ -207,8 +243,6 @@ class CCPNCMagresParser(MagresParser):
 
             logger.error(traceback.format_exc())
             return None
-
-        file_name = 'metadata.archive.json'
 
         try:
             reference = create_archive(
@@ -225,76 +259,82 @@ class CCPNCMagresParser(MagresParser):
             logger.error(traceback.format_exc())
             return None
 
-    def parse_eln_metadata(self, filepath: str, logger: 'BoundLogger') -> dict | None:
+    def parse_eln_metadata(
+        self,
+        filepath: str,
+        logger: 'BoundLogger',
+        upload_root: str | None = None,
+        archive: 'EntryArchive | None' = None,
+    ) -> dict | None:
         """
         Parse metadata from an existing ELN archive.
 
-        Args:
-            filepath: Path to the magres file (used to locate ELN)
-            logger: Logger instance
-
-        Returns:
-            Dictionary with metadata, or None if ELN not found
+        Resolution order:
+        1. Per-entry `<stem>_metadata.archive.json` in the same directory as `filepath`
+        2. Shared `metadata.archive.json` in the same directory as `filepath`
+        3. Shared `metadata.archive.json` at `upload_root`
         """
-        # Look for metadata.archive.json file in the same directory
-        try:
-            eln_files = get_files(
-                pattern='metadata.archive.json',
-                filepath=filepath,
-                deep=False,  # Only check same directory as mainfile
-            )
-        except ValueError as e:
-            logger.error(str(e))
-            return None
+        stem = os.path.splitext(self.basename)[0]
+        per_entry_name = f'{stem}_metadata.archive.json'
+        mainfile_rel = (
+            self._get_mainfile_relative(archive) if archive else self.basename
+        )
 
-        if not eln_files:
-            return None
+        candidates: list[tuple[str, bool]] = []
+        per_entry_path = os.path.join(os.path.dirname(filepath), per_entry_name)
+        if os.path.isfile(per_entry_path):
+            candidates.append((per_entry_path, True))
 
-        eln_file_path = eln_files[0]
+        same_dir_shared = os.path.join(
+            os.path.dirname(filepath), 'metadata.archive.json'
+        )
+        if os.path.isfile(same_dir_shared):
+            candidates.append((same_dir_shared, False))
 
-        try:
-            import json
+        if upload_root:
+            root_shared = os.path.join(upload_root, 'metadata.archive.json')
+            if os.path.isfile(root_shared) and root_shared != same_dir_shared:
+                candidates.append((root_shared, False))
 
-            with open(eln_file_path) as f:
-                eln_data = json.load(f)
+        for eln_file_path, is_per_entry in candidates:
+            try:
+                with open(eln_file_path) as f:
+                    eln_data = json.load(f)
 
-            # Extract the data section
-            data_section = eln_data.get('data', {})
+                data_section = eln_data.get('data', {})
+                if not isinstance(data_section, dict):
+                    continue
 
-            # Check if this ELN is for this magres file
-            if data_section.get('main_entry') != self.basename:
-                logger.warning(
-                    f"ELN main_entry '{data_section.get('main_entry')}' "
-                    f"doesn't match current file '{self.basename}'"
-                )
-                return None
+                if not is_per_entry:
+                    linked_entries = list(data_section.get('main_entries') or [])
+                    single_entry = data_section.get('main_entry')
+                    if single_entry and single_entry not in linked_entries:
+                        linked_entries.append(single_entry)
 
-            # Build metadata dict from ELN data
-            metadata_dict = {
-                'chemname': data_section.get('chemical_name'),
-                'ORCID': data_section.get('orcid_id'),
-            }
+                    if linked_entries:
+                        matched = any(
+                            ref in (mainfile_rel, self.basename)
+                            or os.path.basename(ref) == self.basename
+                            for ref in linked_entries
+                        )
+                        if not matched:
+                            logger.warning(
+                                f"ELN '{eln_file_path}' targets {linked_entries} "
+                                f"which does not match '{mainfile_rel}'"
+                            )
+                            continue
 
-            # Version metadata from ELN
-            version_metadata = {
-                'license': data_section.get('license'),
-                'extref_type': data_section.get('external_database_name'),
-                'extref_code': data_section.get('external_database_reference_code'),
-                'notes': data_section.get('uploader_author_notes'),
-                'chemform': data_section.get('structural_descriptor_notes'),
-                'doi': data_section.get('doi'),
-            }
-            metadata_dict['version_metadata'] = version_metadata
+                metadata_dict = eln_dict_to_metadata_dict(data_section)
+                logger.info(f'Successfully loaded metadata from ELN: {eln_file_path}')
+                return metadata_dict
 
-            logger.info(f'Successfully loaded metadata from ELN: {eln_file_path}')
-            return metadata_dict
+            except Exception as e:
+                logger.error(f'Failed to parse ELN metadata from {eln_file_path}: {e}')
+                import traceback
 
-        except Exception as e:
-            logger.error(f'Failed to parse ELN metadata from {eln_file_path}: {e}')
-            import traceback
+                logger.error(traceback.format_exc())
 
-            logger.error(traceback.format_exc())
-            return None
+        return None
 
     def parse_json_file(
         self, filepath: str, logger: 'BoundLogger', upload_root: str = None
@@ -407,7 +447,7 @@ class CCPNCMagresParser(MagresParser):
         logger: 'BoundLogger',
     ) -> None:
         """Parse all NMR quantities and assign them to outputs."""
-        atom_state_class = AtomsState
+        atom_state_class = AtomState
 
         # Create parser context
         parser_context = {
@@ -621,9 +661,12 @@ class CCPNCMagresParser(MagresParser):
         ccpnc_metadata = None
         metadata_source = None
 
-        # First, check if there's an existing ELN with metadata
+        # First, check if there's an existing ELN with metadata (per-entry or shared)
         eln_metadata_dict = self.parse_eln_metadata(
-            filepath=self.mainfile, logger=logger
+            filepath=self.mainfile,
+            logger=logger,
+            upload_root=upload_root,
+            archive=archive,
         )
         if eln_metadata_dict:
             ccpnc_metadata = self.populate_metadata_from_dict(
@@ -634,7 +677,7 @@ class CCPNCMagresParser(MagresParser):
             metadata_source = 'eln'
             logger.info('Using metadata from existing ELN entry')
 
-        # If no ELN, check for JSON file
+        # If no ELN, check for JSON file (legacy bulk import)
         if not ccpnc_metadata:
             json_metadata = self.parse_json_file(
                 filepath=self.mainfile, logger=logger, upload_root=upload_root
@@ -643,7 +686,7 @@ class CCPNCMagresParser(MagresParser):
                 ccpnc_metadata = json_metadata
                 metadata_source = 'json'
 
-        # If no JSON, check for CSV file
+        # If no JSON, check for CSV file (legacy bulk import)
         if not ccpnc_metadata:
             metadata_dict = self.parse_csv_metadata(
                 filepath=self.mainfile,
@@ -659,30 +702,29 @@ class CCPNCMagresParser(MagresParser):
                 )
                 metadata_source = 'csv'
 
-        # Attach metadata if found from any source
-        if ccpnc_metadata:
-            simulation.ccpnc_metadata = ccpnc_metadata
+        # Always ensure computable material properties (formula, stoichiometry,
+        # elements_ratios) are populated from the parsed structure
+        if ccpnc_metadata is None:
+            ccpnc_metadata = CCPNCMetadata()
+        if simulation.model_system:
+            populate_computed_material_properties(
+                ccpnc_metadata, simulation.model_system[0]
+            )
+        simulation.ccpnc_metadata = ccpnc_metadata
 
-        # Only create ELN if no metadata was found from any source
+        # Create a shared upload-level ELN if no metadata file was found from any source
         if metadata_source is None:
-            magres_files = find_all_files('*.magres', upload_root)
-            if len(magres_files) > 1:
-                logger.error(
-                    f'Found {len(magres_files)} magres files in this upload but no '
-                    f'recognised metadata file was found. No metadata ELN will be '
-                    f'created for this entry. To provide metadata for all uploaded '
-                    f'magres files, please include a "metadata_info.csv" file with one '
-                    f'row per magres file. Required columns: filename, chemname, '
-                    f'license, doi, extref_type, extref_code, extref_other, chemform, '
-                    f'notes. Each "filename" value must exactly match the '
-                    f'corresponding magres filename (e.g. "ethanol.magres").'
-                )
-            else:
-                metadata_reference = self.create_metadata_eln(
-                    archive=archive, logger=logger
-                )
-                if metadata_reference:
-                    simulation.metadata_eln_reference = metadata_reference
+            magres_files = sorted(find_all_files('*.magres', upload_root))
+            linked_mainfiles = [
+                os.path.relpath(path, upload_root) for path in magres_files
+            ] or [self._get_mainfile_relative(archive)]
+            metadata_reference = self.create_metadata_eln(
+                archive=archive,
+                logger=logger,
+                linked_mainfiles=linked_mainfiles,
+            )
+            if metadata_reference:
+                simulation.metadata_eln_reference = metadata_reference
 
     def parse(
         self,

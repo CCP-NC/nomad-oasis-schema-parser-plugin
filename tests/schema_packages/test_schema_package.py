@@ -3,25 +3,22 @@ import json
 import os
 
 import numpy as np
+from nomad.datamodel import EntryArchive
+from nomad.datamodel.results import SpectroscopicProperties
+from nomad.metainfo.elasticsearch_extension import entry_type
 
 from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import (
-    ISOTROPY_ENTRY_CLASSES,
     ORCID,
-    VZZ_ENTRY_CLASSES,
     CCPNCMetadata,
     CCPNCRecord,
-    ElementResolvedElectricFieldGradient,
-    ElementResolvedMagneticShielding,
     ExternalDatabaseReference,
-    IsotropyEntry,
     MaterialProperties,
+    NMRSite,
     PublicationRecord,
-    VzzEntry,
 )
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), '..', 'data')
 EXPECTED_STOICHIOMETRY_COUNT = 21
-EXPECTED_NMR_ELEMENT_COUNT = 39
 
 
 def test_material_properties_fields():
@@ -126,38 +123,34 @@ def test_ccpnc_metadata_from_csv():
         assert fname in found, f'Metadata for {fname} not found in CSV.'
 
 
-def test_element_classes_cover_all_elements():
-    """The per-element magnetic shielding / EFG classes are generated
-    dynamically from a shared element list; check the two dicts stay in
-    sync and cover elements spread across the list (not just the count)."""
-    assert len(ISOTROPY_ENTRY_CLASSES) == EXPECTED_NMR_ELEMENT_COUNT
-    assert set(ISOTROPY_ENTRY_CLASSES) == set(VZZ_ENTRY_CLASSES)
+def test_nmr_sites_nested_elasticsearch_mapping():
+    """`results.properties.spectroscopic.nmr_sites` must be registered as a
+    true Elasticsearch `nested` subsection with `site_label` as label/key."""
+    assert NMRSite.m_def.more.get('label_quantity') == 'site_label'
+    sub_sections = SpectroscopicProperties.m_def.all_sub_sections
+    assert 'nmr_sites' in sub_sections
+    assert sub_sections['nmr_sites'].key_quantity == 'site_label'
 
-    for symbol in ('H', 'C', 'O', 'Al', 'Zr'):
-        assert symbol in ISOTROPY_ENTRY_CLASSES
-        assert symbol in VZZ_ENTRY_CLASSES
-        assert issubclass(ISOTROPY_ENTRY_CLASSES[symbol], IsotropyEntry)
-        assert issubclass(VZZ_ENTRY_CLASSES[symbol], VzzEntry)
+    entry_type._reset()
+    entry_type.create_mapping(EntryArchive.m_def)
+    assert 'results.properties.spectroscopic.nmr_sites' in entry_type.nested_object_keys
 
-
-def test_site_label_used_as_key():
-    """Both the GUI (label_quantity) and backend (key_quantity) labelling
-    mechanisms must point at `site_label`, or per-site entries fall back to
-    being labelled by their plain list index in the archive browser."""
-    for classes, base_class in (
-        (ISOTROPY_ENTRY_CLASSES, IsotropyEntry),
-        (VZZ_ENTRY_CLASSES, VzzEntry),
+    nmr_sites_mapping = (
+        entry_type.mapping['properties']['results']['properties']['properties'][
+            'properties'
+        ]['spectroscopic']['properties']['nmr_sites']
+    )
+    assert nmr_sites_mapping['type'] == 'nested'
+    for field in (
+        'element',
+        'site_label',
+        'atom_types',
+        'magnetic_shielding_isotropy',
+        'magnetic_shielding_anisotropy',
+        'magnetic_shielding_asymmetry',
+        'magnetic_shielding_span',
+        'magnetic_shielding_skew',
+        'efg_vzz',
+        'efg_asymmetry',
     ):
-        for symbol in ('H', 'C'):
-            entry_cls = classes[symbol]
-            assert entry_cls.m_def.more.get('label_quantity') == 'site_label'
-            assert 'site_label' in entry_cls.m_def.all_quantities
-        assert base_class.m_def.more.get('label_quantity') == 'site_label'
-
-    ms_subsections = ElementResolvedMagneticShielding.m_def.all_sub_sections
-    assert ms_subsections['H_isotropy_list'].key_quantity == 'site_label'
-    assert ms_subsections['element_isotropy_list'].key_quantity == 'site_label'
-
-    efg_subsections = ElementResolvedElectricFieldGradient.m_def.all_sub_sections
-    assert efg_subsections['H_vzz_list'].key_quantity == 'site_label'
-    assert efg_subsections['element_vzz_list'].key_quantity == 'site_label'
+        assert field in nmr_sites_mapping['properties']

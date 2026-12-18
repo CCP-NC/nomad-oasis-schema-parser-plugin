@@ -26,20 +26,33 @@ class CCPNCMetadataELN(EntryData):
         a_eln=dict(overview=True),
     )
 
-    # Reference to the main Magres entry
+    # Reference to the main Magres entry (upload-relative path)
     main_entry = Quantity(
         type=str,
-        description='Reference to the main Magres entry (entry_id or filename)',
+        description='Upload-relative path to the main Magres entry',
         a_eln=ELNAnnotation(
             component=ELNComponentEnum.StringEditQuantity,
             label='Main Magres Entry',
         ),
     )
 
+    main_entries = Quantity(
+        type=str,
+        shape=['*'],
+        description=(
+            'Upload-relative paths to all Magres entries linked to this shared ELN. '
+            'When populated, clicking Sync updates all listed entries.'
+        ),
+        a_eln=ELNAnnotation(
+            component=ELNComponentEnum.StringEditQuantity,
+            label='Linked Magres Entries',
+        ),
+    )
+
     trigger_update_main_metadata = Quantity(
         type=bool,
         default=False,
-        description='Sync metadata to Magres entry',
+        description='Sync metadata to linked Magres entry/entries',
         a_eln=ELNAnnotation(
             component=ELNComponentEnum.ActionEditQuantity,
             label='Sync metadata to Magres entry',
@@ -165,8 +178,11 @@ class CCPNCMetadataELN(EntryData):
     def normalize(self, archive, logger):
         if getattr(self, 'trigger_update_main_metadata', False):
             try:
-                # Check if main_entry reference is set
-                if not self.main_entry:
+                targets = list(self.main_entries or [])
+                if not targets and self.main_entry:
+                    targets = [self.main_entry]
+
+                if not targets:
                     logger.error(
                         'Main entry reference is not set. Cannot update metadata.'
                     )
@@ -182,17 +198,18 @@ class CCPNCMetadataELN(EntryData):
                     self.trigger_update_main_metadata = False
                     return
 
-                # Trigger automatic reprocessing of the main entry
-                # The parser will read metadata from this ELN during reprocessing
-                try:
-                    archive.m_context.process_updated_raw_file(
-                        self.main_entry, allow_modify=True
-                    )
-                except Exception as proc_error:
-                    logger.error(
-                        f'Failed to trigger reprocessing: {proc_error}: '
-                        f'Please manually reprocess the main entry to apply changes'
-                    )
+                # Trigger automatic reprocessing of all linked entries
+                for target_path in targets:
+                    try:
+                        archive.m_context.process_updated_raw_file(
+                            target_path, allow_modify=True
+                        )
+                    except Exception as proc_error:
+                        logger.error(
+                            f'Failed to trigger reprocessing for {target_path}: '
+                            f'{proc_error}: Please manually reprocess the main entry '
+                            f'to apply changes'
+                        )
 
             except Exception as e:
                 logger.error(f'Failed to update main metadata: {e}')
