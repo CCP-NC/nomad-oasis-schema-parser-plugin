@@ -135,15 +135,16 @@ def test_nmr_sites_nested_elasticsearch_mapping():
     entry_type.create_mapping(EntryArchive.m_def)
     assert 'results.properties.spectroscopic.nmr_sites' in entry_type.nested_object_keys
 
-    nmr_sites_mapping = (
-        entry_type.mapping['properties']['results']['properties']['properties'][
-            'properties'
-        ]['spectroscopic']['properties']['nmr_sites']
-    )
+    spectroscopic_mapping = entry_type.mapping['properties']['results']['properties'][
+        'properties'
+    ]['properties']['spectroscopic']
+    assert 'chemical_groups' in spectroscopic_mapping['properties']
+    nmr_sites_mapping = spectroscopic_mapping['properties']['nmr_sites']
     assert nmr_sites_mapping['type'] == 'nested'
     for field in (
         'element',
         'site_label',
+        'chemical_group',
         'atom_types',
         'magnetic_shielding_isotropy',
         'magnetic_shielding_anisotropy',
@@ -151,6 +152,7 @@ def test_nmr_sites_nested_elasticsearch_mapping():
         'magnetic_shielding_span',
         'magnetic_shielding_skew',
         'efg_vzz',
+        'efg_cq',
         'efg_asymmetry',
     ):
         assert field in nmr_sites_mapping['properties']
