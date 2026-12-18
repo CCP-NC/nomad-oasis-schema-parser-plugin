@@ -288,3 +288,103 @@ def test_normalizer_skips_non_ccpnc_archive_with_none_logger():
     archive = EntryArchive()
     CCPNCNormalizer().normalize(archive, logger=None)
     assert archive.results is None
+
+
+def test_group_equivalent_sites_checks_full_eigenvalues_and_warns():
+    """_group_equivalent_sites compares all 3 symmetric MS/EFG eigenvalues:
+    - Rotated tensors with matching eigenvalues stay grouped with no warning.
+    - Same sigma_iso and span but differing middle eigenvalue (skew) sub-split & warn.
+    - Small within-tolerance eigenvalue spread stays grouped & logs a warning.
+    """
+    from types import SimpleNamespace
+
+    import numpy as np
+    from nomad.units import ureg
+
+    from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import NMRSite
+
+    warnings: list[str] = []
+    fake_logger = SimpleNamespace(warning=lambda msg: warnings.append(str(msg)))
+
+    def make_site(label: str, iso: float, span: float, vzz: float = 0.2):
+        s = NMRSite()
+        s.element = 'C'
+        s.site_label = label
+        s.magnetic_shielding_isotropy = iso * ureg('ppm')
+        s.magnetic_shielding_span = span * ureg('ppm')
+        s.efg_vzz = vzz * ureg('a_u_efg')
+        s.efg_asymmetry = 0.2
+        return s
+
+    # 1. Exact rotated tensors -> stay grouped, zero warnings
+    theta = np.deg2rad(37.0)
+    rot = np.array(
+        [
+            [np.cos(theta), -np.sin(theta), 0.0],
+            [np.sin(theta), np.cos(theta), 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+    )
+    ms_diag = np.diag([10.0, 50.0, 90.0])
+    ms_rot = rot @ ms_diag @ rot.T
+    # Add antisymmetric part to verify symmetrization strips it cleanly
+    asym_noise = np.array([[0.0, 5.0, -3.0], [-5.0, 0.0, 2.0], [3.0, -2.0, 0.0]])
+    ms_rot_asym = ms_rot + asym_noise
+    efg_diag = np.diag([-0.08, -0.12, 0.20])
+    efg_rot = rot @ efg_diag @ rot.T
+
+    e1 = (
+        CCPNCNormalizer._symmetric_eigenvalues(
+            SimpleNamespace(value=ms_diag * ureg('ppm')), 'ppm'
+        ),
+        CCPNCNormalizer._symmetric_eigenvalues(
+            SimpleNamespace(value=efg_diag * ureg('a_u_efg')), 'a_u_efg'
+        ),
+    )
+    e2 = (
+        CCPNCNormalizer._symmetric_eigenvalues(
+            SimpleNamespace(value=ms_rot_asym * ureg('ppm')), 'ppm'
+        ),
+        CCPNCNormalizer._symmetric_eigenvalues(
+            SimpleNamespace(value=efg_rot * ureg('a_u_efg')), 'a_u_efg'
+        ),
+    )
+    grouped = CCPNCNormalizer._group_equivalent_sites(
+        [
+            (0, 0, make_site('C_1', 50.0, 80.0), e1),
+            (1, 0, make_site('C_2', 50.0, 80.0), e2),
+        ],
+        logger=fake_logger,
+    )
+    expected_pair = 2
+    assert len(grouped) == 1
+    assert grouped[0].multiplicity == expected_pair
+    assert list(grouped[0].equivalent_atom_indices) == [0, 1]
+    assert warnings == []
+
+    # 2. Same sigma_iso and span but differing middle eigenvalue (skew) -> split & warn
+    eig_skew_a = ((0.0, 60.0, 90.0), None)
+    eig_skew_b = ((0.0, 40.0, 90.0), None)
+    s_a = make_site('C_1', 50.0, 90.0)
+    s_b = make_site('C_2', 50.0, 90.0)
+    split = CCPNCNormalizer._group_equivalent_sites(
+        [(0, 0, s_a, eig_skew_a), (1, 0, s_b, eig_skew_b)],
+        logger=fake_logger,
+    )
+    assert len(split) == expected_pair
+    assert any('sub-split' in w for w in warnings)
+
+    # 3. Within-tolerance MS eigenvalue spread (0.03 ppm) -> stays grouped & warns
+    warnings.clear()
+    eig_drift_a = ((10.00, 50.00, 90.00), (-0.08, -0.12, 0.20))
+    eig_drift_b = ((10.03, 50.00, 90.00), (-0.08, -0.12, 0.20))
+    drifted = CCPNCNormalizer._group_equivalent_sites(
+        [
+            (0, 0, make_site('C_1', 50.0, 80.0), eig_drift_a),
+            (1, 0, make_site('C_2', 50.01, 79.97), eig_drift_b),
+        ],
+        logger=fake_logger,
+    )
+    assert len(drifted) == 1
+    assert drifted[0].multiplicity == expected_pair
+    assert any('eigenvalue spread' in w for w in warnings)

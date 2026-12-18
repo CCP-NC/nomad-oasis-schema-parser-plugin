@@ -131,6 +131,38 @@ class CCPNCNormalizer(Normalizer):
                 )
 
     _MIN_CELL_VOLUME = 1e-6
+    _MS_EIGVAL_SPLIT_TOL_PPM = 0.1
+    _EFG_EIGVAL_SPLIT_TOL_AU = 1e-3
+    _MS_EIGVAL_WARN_TOL_PPM = 0.01
+    _EFG_EIGVAL_WARN_TOL_AU = 1e-4
+
+    @staticmethod
+    def _symmetric_eigenvalues(
+        tensor_obj, unit: str
+    ) -> tuple[float, float, float] | None:
+        """Return ascending sorted eigenvalues of the symmetric part of a 3x3
+        NMR tensor (`value` quantity converted to `unit`), or None if absent."""
+        if tensor_obj is None:
+            return None
+        raw = getattr(tensor_obj, 'value', None)
+        if raw is None:
+            return None
+        import numpy as np
+
+        try:
+            if hasattr(raw, 'to'):
+                arr = np.asarray(raw.to(unit).magnitude, dtype=float)
+            elif hasattr(raw, 'magnitude'):
+                arr = np.asarray(raw.magnitude, dtype=float)
+            else:
+                arr = np.asarray(raw, dtype=float)
+        except Exception:
+            return None
+        if arr.shape != (3, 3) or not np.all(np.isfinite(arr)):
+            return None
+        sym = 0.5 * (arr + arr.T)
+        vals = np.linalg.eigvalsh(sym)
+        return (float(vals[0]), float(vals[1]), float(vals[2]))
 
     @staticmethod
     def _to_magnitude(val, unit: str | None = None) -> float | None:
@@ -210,15 +242,41 @@ class CCPNCNormalizer(Normalizer):
                 logger.debug(f'Skipping NMR site symmetry deduplication: {exc}')
             return None
 
+    @staticmethod
+    def _eigenvalues_match(
+        e1: tuple[float, float, float] | None,
+        e2: tuple[float, float, float] | None,
+        tol: float,
+    ) -> bool:
+        if (e1 is None) != (e2 is None):
+            return False
+        if e1 is None or e2 is None:
+            return True
+        return max(abs(a - b) for a, b in zip(e1, e2)) <= tol
+
     @classmethod
-    def _sites_nmr_equivalent(cls, s1, s2) -> bool:
+    def _sites_nmr_equivalent(
+        cls,
+        s1,
+        s2,
+        eig1: tuple[
+            tuple[float, float, float] | None, tuple[float, float, float] | None
+        ]
+        | None = None,
+        eig2: tuple[
+            tuple[float, float, float] | None, tuple[float, float, float] | None
+        ]
+        | None = None,
+    ) -> bool:
         """Check whether two `NMRSite` records agree in element, chemical_group,
-        atom_types, and NMR tensor invariants within tight numerical tolerances."""
-        if s1.element != s2.element:
-            return False
-        if s1.chemical_group != s2.chemical_group:
-            return False
-        if sorted(s1.atom_types or []) != sorted(s2.atom_types or []):
+        atom_types, NMR tensor invariants, and full symmetric MS/EFG eigenvalues
+        within tight numerical tolerances."""
+        metadata_matches = (
+            s1.element == s2.element
+            and s1.chemical_group == s2.chemical_group
+            and sorted(s1.atom_types or []) == sorted(s2.atom_types or [])
+        )
+        if not metadata_matches:
             return False
 
         checks = (
@@ -234,7 +292,14 @@ class CCPNCNormalizer(Normalizer):
                 return False
             if v1 is not None and v2 is not None and abs(v1 - v2) > tol:
                 return False
-        return True
+
+        if eig1 is None or eig2 is None:
+            return True
+        return cls._eigenvalues_match(
+            eig1[0], eig2[0], cls._MS_EIGVAL_SPLIT_TOL_PPM
+        ) and cls._eigenvalues_match(
+            eig1[1], eig2[1], cls._EFG_EIGVAL_SPLIT_TOL_AU
+        )
 
     @classmethod
     def _build_nmr_site(cls, atom, atom_index: int, ms, efg, existing_atom_types):
@@ -327,29 +392,73 @@ class CCPNCNormalizer(Normalizer):
         return by_index, by_label
 
     @classmethod
-    def _group_equivalent_sites(cls, raw_sites):
+    def _group_equivalent_sites(cls, raw_sites, logger=None):
         """Group sites by crystallographic equivalence class, sub-splitting
-        whenever NMR tensors differ."""
-        grouped_by_eq: dict[int, list[list[tuple[int, object]]]] = {}
-        for idx, eq_id, site in raw_sites:
+        whenever NMR tensors (invariants or symmetric eigenvalues) differ."""
+        grouped_by_eq: dict[int, list[list[tuple[int, object, tuple | None]]]] = {}
+        for item in raw_sites:
+            idx, eq_id, site = item[0], item[1], item[2]
+            eigs = item[3] if len(item) > 3 else None  # noqa: PLR2004
             clusters = grouped_by_eq.setdefault(eq_id, [])
             placed = False
             for cluster in clusters:
-                if cls._sites_nmr_equivalent(cluster[0][1], site):
-                    cluster.append((idx, site))
+                if cls._sites_nmr_equivalent(cluster[0][1], site, cluster[0][2], eigs):
+                    cluster.append((idx, site, eigs))
                     placed = True
                     break
             if not placed:
-                clusters.append([(idx, site)])
+                clusters.append([(idx, site, eigs)])
 
         nmr_sites = []
         for clusters in grouped_by_eq.values():
+            if len(clusters) > 1 and logger is not None:
+                labels = [
+                    getattr(c[0][1], 'site_label', None) or f'atom {c[0][0]}'
+                    for c in clusters
+                ]
+                logger.warning(
+                    'Symmetry-equivalent atoms sub-split by NMR tensor differences: '
+                    f'{labels}'
+                )
             for cluster in clusters:
-                rep_idx, rep_site = cluster[0]
-                indices = [i for i, _ in cluster]
+                rep_idx, rep_site, _ = cluster[0]
+                indices = [i for i, _, _ in cluster]
                 rep_site.atom_index = rep_idx
                 rep_site.equivalent_atom_indices = indices
                 rep_site.multiplicity = len(indices)
+
+                if len(cluster) > 1 and logger is not None:
+                    ms_eigs = [e[0] for _, _, e in cluster if e and e[0] is not None]
+                    efg_eigs = [e[1] for _, _, e in cluster if e and e[1] is not None]
+                    ms_spread = (
+                        max(
+                            max(v[k] for v in ms_eigs) - min(v[k] for v in ms_eigs)
+                            for k in range(3)
+                        )
+                        if len(ms_eigs) > 1
+                        else 0.0
+                    )
+                    efg_spread = (
+                        max(
+                            max(v[k] for v in efg_eigs) - min(v[k] for v in efg_eigs)
+                            for k in range(3)
+                        )
+                        if len(efg_eigs) > 1
+                        else 0.0
+                    )
+                    if (
+                        ms_spread > cls._MS_EIGVAL_WARN_TOL_PPM
+                        or efg_spread > cls._EFG_EIGVAL_WARN_TOL_AU
+                    ):
+                        label = (
+                            getattr(rep_site, 'site_label', None) or f'atom {rep_idx}'
+                        )
+                        logger.warning(
+                            f'Equivalent NMR site {label} (multiplicity '
+                            f'{len(indices)}) shows tensor eigenvalue spread: '
+                            f'MS={ms_spread:.4f} ppm, EFG={efg_spread:.5f} a.u.'
+                        )
+
                 nmr_sites.append(rep_site)
         return nmr_sites
 
@@ -414,13 +523,17 @@ class CCPNCNormalizer(Normalizer):
             site = self._build_nmr_site(atom, idx, ms, efg, existing_atom_types)
             if site is not None:
                 eq_id = equiv_ids[idx] if equiv_ids is not None else idx
-                raw_sites.append((idx, eq_id, site))
+                eigs = (
+                    self._symmetric_eigenvalues(ms, 'ppm'),
+                    self._symmetric_eigenvalues(efg, 'a_u_efg'),
+                )
+                raw_sites.append((idx, eq_id, site, eigs))
 
         if not raw_sites:
             logger.warning('No valid NMR site records to populate.')
             return
 
-        nmr_sites = self._group_equivalent_sites(raw_sites)
+        nmr_sites = self._group_equivalent_sites(raw_sites, logger=logger)
 
         # Roll up unique chemical groups from already-tagged nmr_sites (and clear
         # any stale values if tags were removed). External atom-typing normalizers
