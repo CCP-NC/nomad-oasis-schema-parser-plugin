@@ -266,3 +266,10 @@ def test_eln_resolution_per_entry_and_shared_subdirectory(tmp_path):
         ('study_a/compound_b.magres', True),
     ]
     assert eln.trigger_update_main_metadata is False
+
+
+def test_normalizer_skips_non_ccpnc_archive_with_none_logger():
+    """CCPNCNormalizer must safely no-op on non-CCPNC archives even when logger=None."""
+    archive = EntryArchive()
+    CCPNCNormalizer().normalize(archive, logger=None)
+    assert archive.results is None

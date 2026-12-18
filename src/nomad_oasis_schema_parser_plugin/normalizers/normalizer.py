@@ -18,6 +18,7 @@ from nomad.normalizing.common import (
     cell_from_ase_atoms,
 )
 from nomad.normalizing.results import ResultsNormalizer
+from nomad.utils import get_logger
 
 if TYPE_CHECKING:
     pass
@@ -30,6 +31,7 @@ from nomad_oasis_schema_parser_plugin.schema_packages.metadata_sync_utilities im
 )
 from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import (
     CCPNCMetadata,
+    CCPNCSimulation,
 )
 
 
@@ -43,9 +45,14 @@ class CCPNCNormalizer(Normalizer):
         archive: EntryArchive,
         logger=None,
     ) -> None:
+        if logger is None:
+            logger = get_logger(__name__)
+        self.logger = logger.bind(normalizer=self.__class__.__name__)
 
-        if logger is not None:
-            self.logger = logger.bind(normalizer=self.__class__.__name__)
+        if not isinstance(archive.data, CCPNCSimulation) and not hasattr(
+            archive, '_ccpnc_sample'
+        ):
+            return
 
         # Create normalizer instance
         results_normalizer = ResultsNormalizer()
@@ -108,6 +115,9 @@ class CCPNCNormalizer(Normalizer):
 
         # Best-effort sync of user-chosen CCP-NC license to NOMAD's native
         # archive.metadata.license (Issue 04).
+        self._sync_license_to_metadata(archive)
+
+    def _sync_license_to_metadata(self, archive: EntryArchive) -> None:
         ccpnc_record = getattr(
             getattr(archive.data, 'ccpnc_metadata', None), 'ccpnc_record', None
         )
