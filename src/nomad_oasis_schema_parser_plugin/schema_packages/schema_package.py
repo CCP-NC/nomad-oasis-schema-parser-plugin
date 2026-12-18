@@ -209,7 +209,8 @@ class NMRSite(MSection):
     atom_index = Quantity(
         type=np.int32,
         description=(
-            '0-based index of the representative atom in model_system[0].particle_states '
+            '0-based index of the representative atom in '
+            'model_system[0].particle_states '
             '(used for highlighting matched sites in 3D viewers).'
         ),
         a_elasticsearch=Elasticsearch(),

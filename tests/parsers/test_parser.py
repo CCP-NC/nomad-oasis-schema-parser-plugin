@@ -3,6 +3,7 @@ import os
 # Import first to register the plugin normalizer entry points, avoiding
 # a circular import when CCPNCNormalizer is imported directly below.
 import nomad.normalizing  # noqa: F401
+import pytest
 import structlog
 from nomad.datamodel import EntryArchive
 
@@ -145,7 +146,7 @@ def test_normalizer_populates_nested_nmr_sites():
     # Verify Cq = 0.23496477815245767 * Q(2H=2.86 mb) * Vzz(a.u.)
     vzz_au = first_site.efg_vzz.to('a_u_efg').magnitude
     cq_mhz = first_site.efg_cq.to('MHz').magnitude
-    assert abs(cq_mhz - (0.23496477815245767 * 2.86 * vzz_au)) < 1e-5
+    assert cq_mhz == pytest.approx(0.23496477815245767 * 2.86 * vzz_au, abs=1e-5)
 
     # Pre-populated atom_types should survive re-normalization
     first_site.atom_types = ['aromatic_H']
@@ -172,14 +173,15 @@ def test_auto_computed_material_properties_without_json():
     assert mp is not None
     assert len(mp.formula) > 0
     assert len(mp.stoichiometry) == len(mp.formula)
-    assert abs(sum(mp.elements_ratios) - 1.0) < 1e-6
+    assert sum(mp.elements_ratios) == pytest.approx(1.0, abs=1e-6)
 
 
 def test_eln_resolution_per_entry_and_shared_subdirectory(tmp_path):
     """
     Verify:
     - Shared upload-level `metadata.archive.json` matches subdirectory `.magres`
-      entries via upload-relative `main_entries` and preserves `external_database_name_other`.
+      entries via upload-relative `main_entries` and preserves
+      `external_database_name_other`.
     - Per-entry `<stem>_metadata.archive.json` takes precedence over shared ELN.
     - `CCPNCMetadataELN.normalize()` triggers reprocessing for all `main_entries`.
     """
@@ -232,9 +234,10 @@ def test_eln_resolution_per_entry_and_shared_subdirectory(tmp_path):
     meta_a = archive_a.data.ccpnc_metadata
     assert meta_a.material_properties.chemical_name == 'Shared Crystal'
     assert meta_a.ccpnc_record.license == 'PDDL v1.0'
-    assert meta_a.external_database_reference.external_database_name == 'other'
-    assert meta_a.external_database_reference.external_database_name_other == 'custom_db'
-    assert meta_a.external_database_reference.external_database_reference_code == 'REF-123'
+    ext_ref = meta_a.external_database_reference
+    assert ext_ref.external_database_name == 'other'
+    assert ext_ref.external_database_name_other == 'custom_db'
+    assert ext_ref.external_database_reference_code == 'REF-123'
 
     # Parse compound_b -> per-entry ELN takes precedence
     archive_b = EntryArchive()

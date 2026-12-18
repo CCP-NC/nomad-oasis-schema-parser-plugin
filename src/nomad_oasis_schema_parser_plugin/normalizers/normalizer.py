@@ -120,9 +120,12 @@ class CCPNCNormalizer(Normalizer):
                     f'Could not sync license to archive.metadata.license: {exc}'
                 )
 
+    _MIN_CELL_VOLUME = 1e-6
+
     @staticmethod
     def _to_magnitude(val, unit: str | None = None) -> float | None:
-        """Convert a pint Quantity or numeric value to a plain float (in `unit` if given)."""
+        """Convert a pint Quantity or numeric value to a plain float
+        (in `unit` if given)."""
         if val is None:
             return None
         if hasattr(val, 'to') and unit is not None:
@@ -167,7 +170,10 @@ class CCPNCNormalizer(Normalizer):
                 else lattice,
                 dtype=float,
             )
-            if cell_ang.shape != (3, 3) or abs(np.linalg.det(cell_ang)) < 1e-6:
+            if (
+                cell_ang.shape != (3, 3)
+                or abs(np.linalg.det(cell_ang)) < CCPNCNormalizer._MIN_CELL_VOLUME
+            ):
                 return None
 
             numbers = [
@@ -219,21 +225,23 @@ class CCPNCNormalizer(Normalizer):
         return True
 
     @classmethod
-    def _build_nmr_site(
-        cls, atom, atom_index: int, ms, efg, existing_atom_types, nmr_site_cls
-    ):
-        """Build one `NMRSite` record merging MS, EFG, default Cq, and any atom_types."""
+    def _build_nmr_site(cls, atom, atom_index: int, ms, efg, existing_atom_types):
+        """Build one `NMRSite` record merging MS, EFG, default Cq,
+        and any atom_types."""
         from nomad.units import ureg
 
         from nomad_oasis_schema_parser_plugin.normalizers.nmr_isotopes import (
             compute_default_cq_mhz,
+        )
+        from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import (
+            NMRSite,
         )
 
         chemical_symbol = getattr(atom, 'chemical_symbol', None)
         if chemical_symbol is None:
             return None
 
-        site = nmr_site_cls()
+        site = NMRSite()
         site.element = chemical_symbol
         site.site_label = getattr(atom, 'label', None)
         site.atom_index = atom_index
@@ -277,6 +285,33 @@ class CCPNCNormalizer(Normalizer):
                 existing[prev.site_label] = list(prev.atom_types)
         return existing
 
+    @classmethod
+    def _group_equivalent_sites(cls, raw_sites):
+        """Group sites by crystallographic equivalence class, sub-splitting
+        whenever NMR tensors differ."""
+        grouped_by_eq: dict[int, list[list[tuple[int, object]]]] = {}
+        for idx, eq_id, site in raw_sites:
+            clusters = grouped_by_eq.setdefault(eq_id, [])
+            placed = False
+            for cluster in clusters:
+                if cls._sites_nmr_equivalent(cluster[0][1], site):
+                    cluster.append((idx, site))
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([(idx, site)])
+
+        nmr_sites = []
+        for clusters in grouped_by_eq.values():
+            for cluster in clusters:
+                rep_idx, rep_site = cluster[0]
+                indices = [i for i, _ in cluster]
+                rep_site.atom_index = rep_idx
+                rep_site.equivalent_atom_indices = indices
+                rep_site.multiplicity = len(indices)
+                nmr_sites.append(rep_site)
+        return nmr_sites
+
     def _populate_nmr_sites(self, archive: EntryArchive, logger) -> None:
         """Populate `results.properties.spectroscopic.nmr_sites` with one nested
         `NMRSite` record per symmetry- and NMR-inequivalent atomic site combining
@@ -316,22 +351,16 @@ class CCPNCNormalizer(Normalizer):
             if getattr(efg, 'entity_ref', None) is not None
         }
 
-        from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import (
-            NMRSite,
-        )
-
         existing_atom_types = self._get_existing_atom_types(archive)
         equiv_ids = self._get_equivalent_atom_ids(model_systems[0], logger=logger)
 
-        raw_sites: list[tuple[int, int, NMRSite]] = []
+        raw_sites = []
         for idx, atom in enumerate(particle_states):
             ms = ms_by_atom.get(id(atom))
             efg = efg_by_atom.get(id(atom))
             if ms is None and efg is None:
                 continue
-            site = self._build_nmr_site(
-                atom, idx, ms, efg, existing_atom_types, NMRSite
-            )
+            site = self._build_nmr_site(atom, idx, ms, efg, existing_atom_types)
             if site is not None:
                 eq_id = equiv_ids[idx] if equiv_ids is not None else idx
                 raw_sites.append((idx, eq_id, site))
@@ -340,28 +369,7 @@ class CCPNCNormalizer(Normalizer):
             logger.warning('No valid NMR site records to populate.')
             return
 
-        # Group by crystallographic equivalence class, sub-splitting if NMR tensors differ
-        grouped_by_eq: dict[int, list[list[tuple[int, NMRSite]]]] = {}
-        for idx, eq_id, site in raw_sites:
-            clusters = grouped_by_eq.setdefault(eq_id, [])
-            placed = False
-            for cluster in clusters:
-                if self._sites_nmr_equivalent(cluster[0][1], site):
-                    cluster.append((idx, site))
-                    placed = True
-                    break
-            if not placed:
-                clusters.append([(idx, site)])
-
-        nmr_sites: list[NMRSite] = []
-        for clusters in grouped_by_eq.values():
-            for cluster in clusters:
-                rep_idx, rep_site = cluster[0]
-                indices = [i for i, _ in cluster]
-                rep_site.atom_index = rep_idx
-                rep_site.equivalent_atom_indices = indices
-                rep_site.multiplicity = len(indices)
-                nmr_sites.append(rep_site)
+        nmr_sites = self._group_equivalent_sites(raw_sites)
 
         if archive.results is None:
             archive.results = Results()

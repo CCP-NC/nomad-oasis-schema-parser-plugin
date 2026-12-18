@@ -276,14 +276,18 @@ class CCPNCMagresParser(MagresParser):
         """
         stem = os.path.splitext(self.basename)[0]
         per_entry_name = f'{stem}_metadata.archive.json'
-        mainfile_rel = self._get_mainfile_relative(archive) if archive else self.basename
+        mainfile_rel = (
+            self._get_mainfile_relative(archive) if archive else self.basename
+        )
 
         candidates: list[tuple[str, bool]] = []
         per_entry_path = os.path.join(os.path.dirname(filepath), per_entry_name)
         if os.path.isfile(per_entry_path):
             candidates.append((per_entry_path, True))
 
-        same_dir_shared = os.path.join(os.path.dirname(filepath), 'metadata.archive.json')
+        same_dir_shared = os.path.join(
+            os.path.dirname(filepath), 'metadata.archive.json'
+        )
         if os.path.isfile(same_dir_shared):
             candidates.append((same_dir_shared, False))
 
