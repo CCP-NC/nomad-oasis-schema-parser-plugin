@@ -153,3 +153,113 @@ def test_normalizer_populates_nested_nmr_sites():
     assert list(archive.results.properties.spectroscopic.nmr_sites[0].atom_types) == [
         'aromatic_H'
     ]
+
+
+def test_auto_computed_material_properties_without_json():
+    """
+    When no JSON/CSV metadata is supplied, CCPNCMagresParser still populates
+    computable material properties (formula, stoichiometry, elements_ratios)
+    directly from the parsed atomic structure.
+    """
+    parser = CCPNCMagresParser()
+    archive = EntryArchive()
+    logger = get_logger()
+
+    magres_path = os.path.join(DATA_DIR, 'multi_upload_file1.magres')
+    parser.parse(magres_path, archive, logger)
+
+    mp = archive.data.ccpnc_metadata.material_properties
+    assert mp is not None
+    assert len(mp.formula) > 0
+    assert len(mp.stoichiometry) == len(mp.formula)
+    assert abs(sum(mp.elements_ratios) - 1.0) < 1e-6
+
+
+def test_eln_resolution_per_entry_and_shared_subdirectory(tmp_path):
+    """
+    Verify:
+    - Shared upload-level `metadata.archive.json` matches subdirectory `.magres`
+      entries via upload-relative `main_entries` and preserves `external_database_name_other`.
+    - Per-entry `<stem>_metadata.archive.json` takes precedence over shared ELN.
+    - `CCPNCMetadataELN.normalize()` triggers reprocessing for all `main_entries`.
+    """
+    import json
+    import shutil
+    from types import SimpleNamespace
+
+    from nomad_oasis_schema_parser_plugin.schema_packages.eln_metadata import (
+        CCPNCMetadataELN,
+    )
+
+    subdir = tmp_path / 'study_a'
+    subdir.mkdir()
+    src_magres = os.path.join(DATA_DIR, 'multi_upload_file1.magres')
+    magres_a = subdir / 'compound_a.magres'
+    magres_b = subdir / 'compound_b.magres'
+    shutil.copy(src_magres, magres_a)
+    shutil.copy(src_magres, magres_b)
+
+    # 1. Shared upload-level ELN at upload root
+    shared_eln = {
+        'data': {
+            'main_entry': 'study_a/compound_a.magres',
+            'main_entries': ['study_a/compound_a.magres', 'study_a/compound_b.magres'],
+            'chemical_name': 'Shared Crystal',
+            'license': 'PDDL v1.0',
+            'external_database_name': 'other',
+            'external_database_name_other': 'custom_db',
+            'external_database_reference_code': 'REF-123',
+        }
+    }
+    (tmp_path / 'metadata.archive.json').write_text(json.dumps(shared_eln))
+
+    # 2. Per-entry override for compound_b only
+    per_entry_eln = {
+        'data': {
+            'main_entry': 'study_a/compound_b.magres',
+            'chemical_name': 'Specific Compound B',
+            'license': 'ODC BY v1.0',
+        }
+    }
+    (subdir / 'compound_b_metadata.archive.json').write_text(json.dumps(per_entry_eln))
+
+    logger = get_logger()
+
+    # Parse compound_a -> gets shared upload-level ELN + external_database_name_other
+    archive_a = EntryArchive()
+    archive_a.metadata = SimpleNamespace(mainfile='study_a/compound_a.magres')
+    CCPNCMagresParser().parse(str(magres_a), archive_a, logger)
+    meta_a = archive_a.data.ccpnc_metadata
+    assert meta_a.material_properties.chemical_name == 'Shared Crystal'
+    assert meta_a.ccpnc_record.license == 'PDDL v1.0'
+    assert meta_a.external_database_reference.external_database_name == 'other'
+    assert meta_a.external_database_reference.external_database_name_other == 'custom_db'
+    assert meta_a.external_database_reference.external_database_reference_code == 'REF-123'
+
+    # Parse compound_b -> per-entry ELN takes precedence
+    archive_b = EntryArchive()
+    archive_b.metadata = SimpleNamespace(mainfile='study_a/compound_b.magres')
+    CCPNCMagresParser().parse(str(magres_b), archive_b, logger)
+    meta_b = archive_b.data.ccpnc_metadata
+    assert meta_b.material_properties.chemical_name == 'Specific Compound B'
+    assert meta_b.ccpnc_record.license == 'ODC BY v1.0'
+
+    # Verify CCPNCMetadataELN.normalize() triggers reprocessing for all main_entries
+    reprocessed = []
+    fake_ctx = SimpleNamespace(
+        process_updated_raw_file=lambda path, allow_modify=True: reprocessed.append(
+            (path, allow_modify)
+        )
+    )
+    eln = CCPNCMetadataELN(
+        main_entry='study_a/compound_a.magres',
+        main_entries=['study_a/compound_a.magres', 'study_a/compound_b.magres'],
+        trigger_update_main_metadata=True,
+    )
+    fake_archive = SimpleNamespace(m_context=fake_ctx)
+    eln.normalize(fake_archive, logger)
+    assert reprocessed == [
+        ('study_a/compound_a.magres', True),
+        ('study_a/compound_b.magres', True),
+    ]
+    assert eln.trigger_update_main_metadata is False

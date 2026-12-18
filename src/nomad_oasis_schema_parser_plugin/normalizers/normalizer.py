@@ -23,14 +23,13 @@ if TYPE_CHECKING:
     pass
 
 
+from nomad_oasis_schema_parser_plugin.schema_packages.metadata_sync_utilities import (
+    create_ccpnc_metadata_from_dict,
+    eln_dict_to_metadata_dict,
+    populate_computed_material_properties,
+)
 from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import (
-    ORCID,
     CCPNCMetadata,
-    CCPNCRecord,
-    ExternalDatabaseReference,
-    FreeTextMetadata,
-    MaterialProperties,
-    PublicationRecord,
 )
 
 
@@ -95,15 +94,31 @@ class CCPNCNormalizer(Normalizer):
             if getattr(mm, 'jacobs_ladder', None) == 'unavailable':
                 mm.jacobs_ladder = None
 
-        # Only try to sync from ELN if no metadata exists yet
-        if not (
-            hasattr(archive.data, 'ccpnc_metadata')
-            and archive.data.ccpnc_metadata is not None
-        ):
-            logger.info('No metadata found, attempting to synchronize from ELN')
-            self._synchronize_metadata_from_eln(archive, logger)
-        else:
-            logger.info('Metadata already present, skipping ELN synchronization')
+        # Synchronize user-entered metadata from ELN if present, and always ensure
+        # computable material properties (formula, stoichiometry, elements_ratios)
+        # are populated from model_system.
+        self._synchronize_metadata_from_eln(archive, logger)
+        model_systems = getattr(archive.data, 'model_system', None) or []
+        if model_systems:
+            if getattr(archive.data, 'ccpnc_metadata', None) is None:
+                archive.data.ccpnc_metadata = CCPNCMetadata()
+            populate_computed_material_properties(
+                archive.data.ccpnc_metadata, model_systems[0]
+            )
+
+        # Best-effort sync of user-chosen CCP-NC license to NOMAD's native
+        # archive.metadata.license (Issue 04).
+        ccpnc_record = getattr(
+            getattr(archive.data, 'ccpnc_metadata', None), 'ccpnc_record', None
+        )
+        chosen_license = getattr(ccpnc_record, 'license', None)
+        if chosen_license and getattr(archive, 'metadata', None) is not None:
+            try:
+                archive.metadata.license = chosen_license
+            except Exception as exc:
+                self.logger.debug(
+                    f'Could not sync license to archive.metadata.license: {exc}'
+                )
 
     @staticmethod
     def _to_magnitude(val, unit: str | None = None) -> float | None:
@@ -584,176 +599,75 @@ class CCPNCNormalizer(Normalizer):
         self, archive: EntryArchive, logger=None
     ) -> bool:
         """
-        Synchronize metadata from ELN entry if it exists and no metadata is already
-        present.
-        Maps ELN level fields to hierarchical CCPNCMetadata structure.
-
-        Returns:
-            bool: True if metadata was successfully synchronized, False otherwise
+        Synchronize metadata from an associated ELN archive using the single
+        consolidated `eln_dict_to_metadata_dict` + `create_ccpnc_metadata_from_dict`
+        pipeline. Checks per-entry `<stem>_metadata.archive.json` before shared
+        `metadata.archive.json`.
         """
-
-        # Helper function
-        def update_field(parent_obj, parent_class, field_name, new_value, display_name):
-            """Helper to update a field with logging"""
-            if not new_value:  # Skip empty strings and None
-                return parent_obj
-
-            # Initialise parent if needed
-            if not parent_obj:
-                parent_obj = parent_class()
-
-            old_value = getattr(parent_obj, field_name, None)
-            if old_value != new_value:
-                setattr(parent_obj, field_name, new_value)
-
-            return parent_obj
-
-        # Check if metadata already exists (from JSON or CSV parsing)
-        if (
-            hasattr(archive.data, 'ccpnc_metadata')
-            and archive.data.ccpnc_metadata is not None
-        ):
-            logger.info(
-                'Metadata already exists from JSON/CSV parsing, '
-                'skipping ELN synchronization'
-            )
-            return True
-
-        # Check if ELN reference exists
         if (
             not hasattr(archive.data, 'metadata_eln_reference')
             or archive.data.metadata_eln_reference is None
         ):
-            logger.info('No ELN reference found, skipping metadata synchronization')
             return False
 
-        metadata_file = 'metadata.archive.json'
+        if not hasattr(archive.m_context, 'raw_file'):
+            return False
 
-        try:
-            with archive.m_context.raw_file(metadata_file, 'r') as f:
-                metadata_data = json.load(f)
+        import os
 
-            # Extract the ELN data and convert to CCPNCMetadata
-            eln_data = metadata_data.get('data', {})
-            # Check if there's any ELN data at all
-            if not eln_data:
-                self.logger.warning('No ELN data found in metadata file')
+        mainfile = getattr(getattr(archive, 'metadata', None), 'mainfile', None) or ''
+        stem = os.path.splitext(mainfile)[0] if mainfile else ''
+        candidate_files = []
+        if stem:
+            candidate_files.append(f'{stem}_metadata.archive.json')
+        if mainfile and os.path.dirname(mainfile):
+            candidate_files.append(
+                os.path.join(os.path.dirname(mainfile), 'metadata.archive.json')
+            )
+        candidate_files.append('metadata.archive.json')
+
+        eln_data = None
+        for metadata_file in candidate_files:
+            try:
+                with archive.m_context.raw_file(metadata_file, 'r') as f:
+                    metadata_data = json.load(f)
+                candidate_data = metadata_data.get('data', {})
+                if isinstance(candidate_data, dict) and candidate_data:
+                    eln_data = candidate_data
+                    break
+            except (FileNotFoundError, KeyError):
+                continue
+            except Exception as e:
+                self.logger.error(f'Error reading ELN {metadata_file}: {e}')
                 return False
 
-            # Check if any relevant fields exist in the ELN data
-            relevant_fields = [
-                'chemical_name',
-                'orcid_id',
-                'license',
-                'doi',
-                'external_database_name',
-                'external_database_name_other',
-                'external_database_reference_code',
-                'structural_descriptor_notes',
-                'uploader_author_notes',
-            ]
+        if not eln_data:
+            return False
 
-            has_relevant_data = any(eln_data.get(field) for field in relevant_fields)
-            if not has_relevant_data:
-                self.logger.warning('No relevant CCPNC metadata fields found in ELN')
-                return False
+        relevant_fields = (
+            'chemical_name',
+            'orcid_id',
+            'license',
+            'doi',
+            'external_database_name',
+            'external_database_name_other',
+            'external_database_reference_code',
+            'structural_descriptor_notes',
+            'uploader_author_notes',
+        )
+        if not any(eln_data.get(field) for field in relevant_fields):
+            return False
 
-            # Extract ELN DATA
-            simulation = archive.data
+        metadata_dict = eln_dict_to_metadata_dict(eln_data)
+        synced = create_ccpnc_metadata_from_dict(
+            metadata_dict,
+            getattr(archive, '_ccpnc_calculation_params', None) or {},
+            logger or self.logger,
+        )
+        model_systems = getattr(archive.data, 'model_system', None) or []
+        if model_systems:
+            populate_computed_material_properties(synced, model_systems[0])
 
-            # Initialize ccpnc_metadata if needed
-            if not simulation.ccpnc_metadata:
-                simulation.ccpnc_metadata = CCPNCMetadata()
-
-            # Material Properties mapping
-            simulation.ccpnc_metadata.material_properties = update_field(
-                simulation.ccpnc_metadata.material_properties,
-                MaterialProperties,
-                'chemical_name',
-                eln_data.get('chemical_name'),
-                'Chemical Name',
-            )
-
-            # ORCID mapping
-            simulation.ccpnc_metadata.orcid = update_field(
-                simulation.ccpnc_metadata.orcid,
-                ORCID,
-                'orcid_id',
-                eln_data.get('orcid_id'),
-                'ORCID ID',
-            )
-
-            # License mapping
-            simulation.ccpnc_metadata.ccpnc_record = update_field(
-                simulation.ccpnc_metadata.ccpnc_record,
-                CCPNCRecord,
-                'license',
-                eln_data.get('license'),
-                'License',
-            )
-
-            # Publication DOI mapping
-            simulation.ccpnc_metadata.publication_record = update_field(
-                simulation.ccpnc_metadata.publication_record,
-                PublicationRecord,
-                'doi',
-                eln_data.get('doi'),
-                'Publication DOI',
-            )
-
-            # External Database Reference mapping
-            simulation.ccpnc_metadata.external_database_reference = update_field(
-                simulation.ccpnc_metadata.external_database_reference,
-                ExternalDatabaseReference,
-                'external_database_name',
-                eln_data.get('external_database_name'),
-                'External Database Name',
-            )
-
-            simulation.ccpnc_metadata.external_database_reference = update_field(
-                simulation.ccpnc_metadata.external_database_reference,
-                ExternalDatabaseReference,
-                'external_database_name_other',
-                eln_data.get('external_database_name_other'),
-                'Other External Database Name',
-            )
-
-            simulation.ccpnc_metadata.external_database_reference = update_field(
-                simulation.ccpnc_metadata.external_database_reference,
-                ExternalDatabaseReference,
-                'external_database_reference_code',
-                eln_data.get('external_database_reference_code'),
-                'External Database Reference Code',
-            )
-
-            # Free Text Metadata mapping
-            simulation.ccpnc_metadata.free_text_metadata = update_field(
-                simulation.ccpnc_metadata.free_text_metadata,
-                FreeTextMetadata,
-                'structural_descriptor_notes',
-                eln_data.get('structural_descriptor_notes'),
-                'Additonal structural descriptors',
-            )
-
-            simulation.ccpnc_metadata.free_text_metadata = update_field(
-                simulation.ccpnc_metadata.free_text_metadata,
-                FreeTextMetadata,
-                'uploader_author_notes',
-                eln_data.get('uploader_author_notes'),
-                "Author's Notes",
-            )
-
-            self.logger.info('Successfully synchronized metadata from ELN')
-            return True
-
-        except KeyError:
-            self.logger.error(
-                'No ELN metadata file found, which is expected when metadata '
-                'comes from JSON/CSV'
-            )
-        except Exception as e:
-            self.logger.error(f'Error: {e}')
-            import traceback
-
-            self.logger.error(traceback.format_exc())
-        return False
+        archive.data.ccpnc_metadata = synced
+        self.logger.info('Successfully synchronized metadata from ELN')
+        return True

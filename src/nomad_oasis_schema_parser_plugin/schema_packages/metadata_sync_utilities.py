@@ -1,4 +1,6 @@
+import math
 import re
+from collections import Counter
 
 from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import (
     ORCID,
@@ -9,6 +11,74 @@ from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import (
     MaterialProperties,
     PublicationRecord,
 )
+
+
+def compute_material_composition(
+    symbols: list[str],
+) -> tuple[list[dict], list[dict], list[float]]:
+    """Compute CCP-NC `formula`, `stoichiometry` (GCD-reduced), and
+    `elements_ratios` from a list of atomic element symbols."""
+    if not symbols:
+        return [], [], []
+    counts = Counter(symbols)
+    total = sum(counts.values())
+    sorted_species = sorted(counts.keys())
+    gcd_val = math.gcd(*counts.values()) if counts else 1
+
+    formula = [{'species': sym, 'n': int(counts[sym])} for sym in sorted_species]
+    stoichiometry = [
+        {'species': sym, 'n': int(counts[sym] // gcd_val)} for sym in sorted_species
+    ]
+    elements_ratios = [counts[sym] / total for sym in sorted_species]
+    return formula, stoichiometry, elements_ratios
+
+
+def populate_computed_material_properties(
+    ccpnc_metadata: CCPNCMetadata,
+    model_system,
+) -> None:
+    """Auto-populate computable material properties (`formula`, `stoichiometry`,
+    `elements_ratios`) from `model_system.particle_states` whenever missing."""
+    particle_states = getattr(model_system, 'particle_states', None)
+    if not particle_states:
+        return
+    symbols = [
+        getattr(atom, 'chemical_symbol', None)
+        for atom in particle_states
+        if getattr(atom, 'chemical_symbol', None)
+    ]
+    if not symbols:
+        return
+
+    formula, stoichiometry, elements_ratios = compute_material_composition(symbols)
+    if ccpnc_metadata.material_properties is None:
+        ccpnc_metadata.material_properties = MaterialProperties()
+
+    mp = ccpnc_metadata.material_properties
+    if not mp.formula:
+        mp.formula = formula
+    if not mp.stoichiometry:
+        mp.stoichiometry = stoichiometry
+    if mp.elements_ratios is None or len(mp.elements_ratios) == 0:
+        mp.elements_ratios = elements_ratios
+
+
+def eln_dict_to_metadata_dict(eln_data: dict) -> dict:
+    """Convert raw `CCPNCMetadataELN` JSON data into the canonical metadata dict
+    consumed by `create_ccpnc_metadata_from_dict`."""
+    return {
+        'chemname': eln_data.get('chemical_name'),
+        'ORCID': eln_data.get('orcid_id'),
+        'version_metadata': {
+            'license': eln_data.get('license'),
+            'extref_type': eln_data.get('external_database_name'),
+            'extref_other': eln_data.get('external_database_name_other'),
+            'extref_code': eln_data.get('external_database_reference_code'),
+            'notes': eln_data.get('uploader_author_notes'),
+            'chemform': eln_data.get('structural_descriptor_notes'),
+            'doi': eln_data.get('doi'),
+        },
+    }
 
 
 def get_value_or_none(data, key, default=None):
@@ -142,6 +212,9 @@ def create_ccpnc_metadata_from_dict(metadata_dict, calculation_params, logger):
     )
     external_database_reference.external_database_name = get_value_or_none(
         version_metadata, 'extref_type'
+    )
+    external_database_reference.external_database_name_other = get_value_or_none(
+        version_metadata, 'extref_other'
     )
     external_database_reference.external_database_reference_code = get_value_or_none(
         version_metadata, 'extref_code'
