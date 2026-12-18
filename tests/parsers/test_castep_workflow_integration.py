@@ -306,7 +306,13 @@ def test_ccpnc_magres_links_companion_geomopt_and_nmr_workflows(tmp_path: Path):
 
 def test_end_to_end_castep_parser_and_ccpnc_magres_folder_dump(tmp_path: Path):
     castep_mod = pytest.importorskip('nomad_simulation_parsers.parsers.castep.parser')
-    castep_parser = castep_mod.CASTEPParser()
+    castep_parser = castep_mod.CASTEPParser(
+        skip_if_magres_present=True,
+        mainfile_contents_re=(
+            r'\|\s*Welcome to\s+(?:Academic Release|Materials Studio)\s+CASTEP'
+        ),
+        mainfile_name_re=r'.*\.castep$',
+    )
 
     opt_dir = tmp_path / '01_opt'
     nmr_dir = tmp_path / '02_nmr'
@@ -320,27 +326,52 @@ def test_end_to_end_castep_parser_and_ccpnc_magres_folder_dump(tmp_path: Path):
     nmr_file.write_text(_SI_NMR_CASTEP, encoding='utf-8')
     magres_file.write_text(_SI_MAGRES, encoding='utf-8')
 
-    # Level 0: CASTEP parser runs on both .castep files first
-    opt_archive = EntryArchive(metadata=EntryMetadata(mainfile='01_opt/si.castep'))
+    # With skip_if_magres_present=True:
+    # - 01_opt/si.castep (GeomOpt) IS parsed as its own entry
+    # - 02_nmr/si.castep (NMR with sibling si.magres) is NOT duplicated
+    assert castep_parser.is_mainfile(
+        str(opt_file),
+        'text/plain',
+        _SI_GEOMOPT_CASTEP.encode('utf-8'),
+        _SI_GEOMOPT_CASTEP,
+    )
+    assert not castep_parser.is_mainfile(
+        str(nmr_file),
+        'text/plain',
+        _SI_NMR_CASTEP.encode('utf-8'),
+        _SI_NMR_CASTEP,
+    )
+
+    # Level 0: CASTEP parser parses 01_opt/si.castep
+    opt_archive = EntryArchive(
+        metadata=EntryMetadata(
+            mainfile='01_opt/si.castep', entry_id='opt_entry_1', domain='dft'
+        )
+    )
     castep_parser.parse(str(opt_file), opt_archive, LOGGER)
     normalize_all(opt_archive)
 
-    nmr_archive = EntryArchive(metadata=EntryMetadata(mainfile='02_nmr/si.castep'))
-    castep_parser.parse(str(nmr_file), nmr_archive, LOGGER)
-    normalize_all(nmr_archive)
-
-    # Level 1: CCPNCMagresParser parses .magres and links both CASTEP entries
+    # Level 1: CCPNCMagresParser parses 02_nmr/si.magres, merges 02_nmr/si.castep
+    # provenance into the SAME entry, and links 01_opt/si.castep as upstream GeomOpt
     magres_parser = CCPNCMagresParser()
     magres_archive = EntryArchive(
-        metadata=EntryMetadata(mainfile='02_nmr/si.magres', domain='dft')
+        metadata=EntryMetadata(
+            mainfile='02_nmr/si.magres', entry_id='nmr_entry_2', domain='dft'
+        )
     )
     magres_parser.parse(str(magres_file), magres_archive, LOGGER)
+
+    # Merged DFT provenance from 02_nmr/si.castep is right inside the single entry
+    assert len(magres_archive.data.outputs[0].total_energies) >= 1
+    assert magres_archive.data.outputs[0].total_energies[0].value.to(
+        'eV'
+    ).magnitude == pytest.approx(-105.5)
+    assert magres_archive.workflow2.name == 'NMR'
+
+    # Now link the preceding GeomOpt entry in the same upload
     linked = magres_parser.link_companion_workflows(
         logger=LOGGER,
-        candidates=[
-            ('01_opt/si.castep', opt_archive),
-            ('02_nmr/si.castep', nmr_archive),
-        ],
+        candidates=[('01_opt/si.castep', opt_archive)],
     )
     assert linked is True
 
@@ -349,9 +380,9 @@ def test_end_to_end_castep_parser_and_ccpnc_magres_folder_dump(tmp_path: Path):
     expected_tasks = 2
     assert len(magres_archive.workflow2.tasks) == expected_tasks
     assert magres_archive.workflow2.tasks[0].name == 'GeometryOptimization CASTEP'
-    assert magres_archive.workflow2.tasks[1].name == 'NMR FirstPrinciples CASTEP'
-    assert (
-        magres_archive.workflow2.method.nmr_method_ref
-        is nmr_archive.data.model_method[0]
+    assert magres_archive.workflow2.tasks[1].name == 'NMR CASTEP'
+    raw_task_ref = magres_archive.workflow2.tasks[0].m_get('task')
+    assert getattr(raw_task_ref, 'm_proxy_value', None) == (
+        '../upload/archive/opt_entry_1#/workflow2'
     )
     assert len(magres_archive.results.properties.spectroscopic.nmr_sites) == 1
