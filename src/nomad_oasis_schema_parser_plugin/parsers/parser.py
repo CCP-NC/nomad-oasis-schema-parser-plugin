@@ -768,7 +768,6 @@ class CCPNCMagresParser(MagresParser):
                 f'by the CCPNC magres parser. Found calc_code: "{code}"'
             )
             return
-            return
 
         # Add XC functional mappings to calculation_params for the normalizer
         calculation_params['_xc_functional_type_map'] = self._xc_functional_type_map
@@ -814,3 +813,8 @@ class CCPNCMagresParser(MagresParser):
         self._parse_and_attach_metadata(simulation, calculation_params, archive, logger)
 
         archive.data = simulation
+
+        # Link companion first-principles NMR and GeometryOptimization archives
+        # in the same upload (CASTEP / QE) when present; keeps the default
+        # 'CCPNC Magres Processing' workflow for standalone .magres uploads.
+        self.link_companion_workflows(logger=logger)

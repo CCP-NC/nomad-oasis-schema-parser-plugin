@@ -1,0 +1,357 @@
+from pathlib import Path
+
+import numpy as np
+import pytest
+from nomad.client import normalize_all
+from nomad.datamodel import EntryArchive, EntryMetadata
+from nomad.units import ureg
+from nomad.utils import get_logger
+from nomad_simulations.schema_packages.general import Program, Simulation
+from nomad_simulations.schema_packages.model_method import DFT
+from nomad_simulations.schema_packages.model_system import ModelSystem
+from nomad_simulations.schema_packages.outputs import Outputs
+from nomad_simulations.schema_packages.particle_state import AtomState
+from nomad_simulations.schema_packages.workflow import (
+    GeometryOptimization,
+    SinglePoint,
+)
+
+from nomad_oasis_schema_parser_plugin.parsers.parser import CCPNCMagresParser
+
+LOGGER = get_logger(__name__)
+
+_SI_MAGRES = """\
+#$magres-abinitio-v1.0
+[calculation]
+calc_code CASTEP
+calc_code_version 24.1
+calc_xcfunctional PBE
+calc_cutoffenergy 600.0 eV
+[/calculation]
+[atoms]
+units lattice Angstrom
+lattice 5.43 0.0 0.0 0.0 5.43 0.0 0.0 0.0 5.43
+units atom Angstrom
+atom Si Si 1 0.0 0.0 0.0
+atom Si Si 2 1.3575 1.3575 1.3575
+[/atoms]
+[magres]
+units ms ppm
+ms Si 1 350.0 0.0 0.0 0.0 350.0 0.0 0.0 0.0 350.0
+ms Si 2 350.0 0.0 0.0 0.0 350.0 0.0 0.0 0.0 350.0
+[/magres]
+"""
+
+_SI_GEOMOPT_CASTEP = """\
+ +-------------------------------------------------+
+ | Welcome to Academic Release CASTEP version 24.1 |
+ +-------------------------------------------------+
+
+ ***************************** General Parameters ******************************
+  
+ type of calculation                            : geometry optimization
+  
+ *********************** Exchange-Correlation Parameters ***********************
+  
+ using functional                               : Perdew Burke Ernzerhof
+  
+ **************************** Basis Set Parameters *****************************
+  
+ plane wave basis set cut-off                   :   600.0000   eV
+  
+ ********************* Geometry Optimization Parameters ************************
+  
+ optimization method                            : BFGS
+  
+ *******************************************************************************
+
+                           -------------------------------
+                                      Unit Cell
+                           -------------------------------
+        Real Lattice(A)                      Reciprocal Lattice(1/A)
+     5.5000000     0.0000000     0.0000000      1.1423973   0.0000000   0.0000000
+     0.0000000     5.5000000     0.0000000      0.0000000   1.1423973   0.0000000
+     0.0000000     0.0000000     5.5000000      0.0000000   0.0000000   1.1423973
+
+                       Lattice parameters(A)       Cell Angles
+                    a =      5.500000          alpha =   90.000000
+                    b =      5.500000          beta  =   90.000000
+                    c =      5.500000          gamma =   90.000000
+
+                       Current cell volume =           166.375000       A**3
+
+                           -------------------------------
+                                     Cell Contents
+                           -------------------------------
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+            x  Element    Atom        Fractional coordinates of atoms  x
+            x            Number           u          v          w      x
+            x----------------------------------------------------------x
+            x  Si           1         0.000000   0.000000   0.000000   x
+            x  Si           2         0.260000   0.260000   0.260000   x
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+BFGS: finished iteration     0 with enthalpy= -1.04000000E+002 eV
+
+Starting BFGS iteration          1 ...
+
+                           -------------------------------
+                                      Unit Cell
+                           -------------------------------
+        Real Lattice(A)                      Reciprocal Lattice(1/A)
+     5.4300000     0.0000000     0.0000000      1.1571244   0.0000000   0.0000000
+     0.0000000     5.4300000     0.0000000      0.0000000   1.1571244   0.0000000
+     0.0000000     0.0000000     5.4300000      0.0000000   0.0000000   1.1571244
+
+                       Lattice parameters(A)       Cell Angles
+                    a =      5.430000          alpha =   90.000000
+                    b =      5.430000          beta  =   90.000000
+                    c =      5.430000          gamma =   90.000000
+
+                       Current cell volume =           160.103007       A**3
+
+                           -------------------------------
+                                     Cell Contents
+                           -------------------------------
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+            x  Element    Atom        Fractional coordinates of atoms  x
+            x            Number           u          v          w      x
+            x----------------------------------------------------------x
+            x  Si           1         0.000000   0.000000   0.000000   x
+            x  Si           2         0.250000   0.250000   0.250000   x
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+Final energy, E             =  -105.500000     eV
+Final free energy (E-TS)    =  -105.500000     eV
+BFGS: finished iteration     1 with enthalpy= -1.05500000E+002 eV
+Finished BFGS
+
+===========================
+BFGS: Final Configuration:
+===========================
+
+                           -------------------------------
+                                      Unit Cell
+                           -------------------------------
+        Real Lattice(A)                      Reciprocal Lattice(1/A)
+     5.4300000     0.0000000     0.0000000      1.1571244   0.0000000   0.0000000
+     0.0000000     5.4300000     0.0000000      0.0000000   1.1571244   0.0000000
+     0.0000000     0.0000000     5.4300000      0.0000000   0.0000000   1.1571244
+
+                       Lattice parameters(A)       Cell Angles
+                    a =      5.430000          alpha =   90.000000
+                    b =      5.430000          beta  =   90.000000
+                    c =      5.430000          gamma =   90.000000
+
+                       Current cell volume =           160.103007       A**3
+
+                           -------------------------------
+                                     Cell Contents
+                           -------------------------------
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+            x  Element    Atom        Fractional coordinates of atoms  x
+            x            Number           u          v          w      x
+            x----------------------------------------------------------x
+            x  Si           1         0.000000   0.000000   0.000000   x
+            x  Si           2         0.250000   0.250000   0.250000   x
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+BFGS: Final Energy = -105.500000 eV
+BFGS: Final Free Energy (E-TS) = -105.500000 eV
+"""
+
+_SI_NMR_CASTEP = """\
+ +-------------------------------------------------+
+ | Welcome to Academic Release CASTEP version 24.1 |
+ +-------------------------------------------------+
+
+ ***************************** General Parameters ******************************
+  
+ type of calculation                            : magnetic resonance
+  
+ *********************** Exchange-Correlation Parameters ***********************
+  
+ using functional                               : Perdew Burke Ernzerhof
+  
+ **************************** Basis Set Parameters *****************************
+  
+ plane wave basis set cut-off                   :   600.0000   eV
+  
+ ********************** Magnetic Resonance Parameters **************************
+  
+ magres task                                    : NMR
+  
+ *******************************************************************************
+
+                           -------------------------------
+                                      Unit Cell
+                           -------------------------------
+        Real Lattice(A)                      Reciprocal Lattice(1/A)
+     5.4300000     0.0000000     0.0000000      1.1571244   0.0000000   0.0000000
+     0.0000000     5.4300000     0.0000000      0.0000000   1.1571244   0.0000000
+     0.0000000     0.0000000     5.4300000      0.0000000   0.0000000   1.1571244
+
+                       Lattice parameters(A)       Cell Angles
+                    a =      5.430000          alpha =   90.000000
+                    b =      5.430000          beta  =   90.000000
+                    c =      5.430000          gamma =   90.000000
+
+                       Current cell volume =           160.103007       A**3
+
+                           -------------------------------
+                                     Cell Contents
+                           -------------------------------
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+            x  Element    Atom        Fractional coordinates of atoms  x
+            x            Number           u          v          w      x
+            x----------------------------------------------------------x
+            x  Si           1         0.000000   0.000000   0.000000   x
+            x  Si           2         0.250000   0.250000   0.250000   x
+            xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+Final energy, E             =  -105.500000     eV
+Final free energy (E-TS)    =  -105.500000     eV
+"""
+
+
+def test_ccpnc_standalone_magres_keeps_default_workflow(tmp_path: Path):
+    magres_file = tmp_path / 'si.magres'
+    magres_file.write_text(_SI_MAGRES, encoding='utf-8')
+
+    parser = CCPNCMagresParser()
+    archive = EntryArchive(metadata=EntryMetadata(mainfile='si.magres'))
+    parser.parse(str(magres_file), archive, LOGGER)
+
+    assert archive.workflow2 is not None
+    assert archive.workflow2.name == 'CCPNC Magres Processing'
+
+
+def test_ccpnc_magres_links_companion_geomopt_and_nmr_workflows(tmp_path: Path):
+    magres_file = tmp_path / 'si.magres'
+    magres_file.write_text(_SI_MAGRES, encoding='utf-8')
+
+    parser = CCPNCMagresParser()
+    archive = EntryArchive(
+        metadata=EntryMetadata(mainfile='02_nmr/si.magres', domain='dft')
+    )
+    parser.parse(str(magres_file), archive, LOGGER)
+
+    # Build companion nomad-simulations archives (GeomOpt -> NMR)
+    lat_init = np.eye(3) * 5.50
+    lat_opt = np.eye(3) * 5.43
+
+    geom_archive = EntryArchive(metadata=EntryMetadata(mainfile='01_opt/si.castep'))
+    geom_sim = Simulation(program=Program(name='CASTEP', version='24.1'))
+    g0 = ModelSystem(
+        is_representative=False,
+        particle_states=[
+            AtomState(chemical_symbol='Si'),
+            AtomState(chemical_symbol='Si'),
+        ],
+        positions=np.array([[0.0, 0.0, 0.0], [1.43, 1.43, 1.43]]) * ureg.angstrom,
+        lattice_vectors=lat_init * ureg.angstrom,
+        periodic_boundary_conditions=[True, True, True],
+    )
+    g1 = ModelSystem(
+        is_representative=True,
+        positions=np.array([[0.0, 0.0, 0.0], [1.3575, 1.3575, 1.3575]]) * ureg.angstrom,
+        lattice_vectors=lat_opt * ureg.angstrom,
+        periodic_boundary_conditions=[True, True, True],
+    )
+    geom_sim.model_system = [g0, g1]
+    geom_archive.data = geom_sim
+    geom_archive.workflow2 = GeometryOptimization()
+
+    nmr_archive = EntryArchive(metadata=EntryMetadata(mainfile='02_nmr/si.castep'))
+    nmr_sim = Simulation(program=Program(name='CASTEP', version='24.1'))
+    n0 = ModelSystem(
+        is_representative=True,
+        particle_states=[
+            AtomState(chemical_symbol='Si'),
+            AtomState(chemical_symbol='Si'),
+        ],
+        positions=np.array([[0.0, 0.0, 0.0], [1.3575, 1.3575, 1.3575]]) * ureg.angstrom,
+        lattice_vectors=lat_opt * ureg.angstrom,
+        periodic_boundary_conditions=[True, True, True],
+    )
+    nmr_dft = DFT(type='NMR', name='NMR')
+    nmr_sim.model_system = [n0]
+    nmr_sim.model_method = [nmr_dft]
+    nmr_sim.outputs = [Outputs(model_system_ref=n0, model_method_ref=nmr_dft)]
+    nmr_archive.data = nmr_sim
+    nmr_archive.workflow2 = SinglePoint(name='NMR')
+
+    linked = parser.link_companion_workflows(
+        logger=LOGGER,
+        candidates=[
+            ('01_opt/si.castep', geom_archive),
+            ('02_nmr/si.castep', nmr_archive),
+        ],
+    )
+    assert linked is True
+    assert archive.workflow2.name == 'NMR Magres'
+    assert archive.workflow2.method.nmr_method_ref is nmr_dft
+    assert [t.name for t in archive.workflow2.tasks] == [
+        'GeometryOptimization CASTEP',
+        'NMR FirstPrinciples CASTEP',
+    ]
+
+    normalize_all(archive)
+    nmr_sites = archive.results.properties.spectroscopic.nmr_sites
+    assert len(nmr_sites) == 1
+    assert nmr_sites[0].element == 'Si'
+    expected_multiplicity = 2
+    assert nmr_sites[0].multiplicity == expected_multiplicity
+
+
+def test_end_to_end_castep_parser_and_ccpnc_magres_folder_dump(tmp_path: Path):
+    castep_mod = pytest.importorskip('nomad_simulation_parsers.parsers.castep.parser')
+    castep_parser = castep_mod.CASTEPParser()
+
+    opt_dir = tmp_path / '01_opt'
+    nmr_dir = tmp_path / '02_nmr'
+    opt_dir.mkdir()
+    nmr_dir.mkdir()
+
+    opt_file = opt_dir / 'si.castep'
+    nmr_file = nmr_dir / 'si.castep'
+    magres_file = nmr_dir / 'si.magres'
+    opt_file.write_text(_SI_GEOMOPT_CASTEP, encoding='utf-8')
+    nmr_file.write_text(_SI_NMR_CASTEP, encoding='utf-8')
+    magres_file.write_text(_SI_MAGRES, encoding='utf-8')
+
+    # Level 0: CASTEP parser runs on both .castep files first
+    opt_archive = EntryArchive(metadata=EntryMetadata(mainfile='01_opt/si.castep'))
+    castep_parser.parse(str(opt_file), opt_archive, LOGGER)
+    normalize_all(opt_archive)
+
+    nmr_archive = EntryArchive(metadata=EntryMetadata(mainfile='02_nmr/si.castep'))
+    castep_parser.parse(str(nmr_file), nmr_archive, LOGGER)
+    normalize_all(nmr_archive)
+
+    # Level 1: CCPNCMagresParser parses .magres and links both CASTEP entries
+    magres_parser = CCPNCMagresParser()
+    magres_archive = EntryArchive(
+        metadata=EntryMetadata(mainfile='02_nmr/si.magres', domain='dft')
+    )
+    magres_parser.parse(str(magres_file), magres_archive, LOGGER)
+    linked = magres_parser.link_companion_workflows(
+        logger=LOGGER,
+        candidates=[
+            ('01_opt/si.castep', opt_archive),
+            ('02_nmr/si.castep', nmr_archive),
+        ],
+    )
+    assert linked is True
+
+    normalize_all(magres_archive)
+    assert magres_archive.workflow2.name == 'NMR Magres'
+    expected_tasks = 2
+    assert len(magres_archive.workflow2.tasks) == expected_tasks
+    assert magres_archive.workflow2.tasks[0].name == 'GeometryOptimization CASTEP'
+    assert magres_archive.workflow2.tasks[1].name == 'NMR FirstPrinciples CASTEP'
+    assert (
+        magres_archive.workflow2.method.nmr_method_ref
+        is nmr_archive.data.model_method[0]
+    )
+    assert len(magres_archive.results.properties.spectroscopic.nmr_sites) == 1
