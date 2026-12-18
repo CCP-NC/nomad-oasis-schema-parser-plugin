@@ -6,10 +6,11 @@ from nomad.client import normalize_all
 from nomad.datamodel import EntryArchive, EntryMetadata
 from nomad.units import ureg
 from nomad.utils import get_logger
+from nomad_parser_magres.parsers.workflow import align_atom_indices
 from nomad_simulations.schema_packages.general import Program, Simulation
 from nomad_simulations.schema_packages.model_method import DFT
 from nomad_simulations.schema_packages.model_system import ModelSystem
-from nomad_simulations.schema_packages.outputs import Outputs
+from nomad_simulations.schema_packages.outputs import Outputs, TotalForce
 from nomad_simulations.schema_packages.particle_state import AtomState
 from nomad_simulations.schema_packages.workflow import (
     GeometryOptimization,
@@ -386,3 +387,121 @@ def test_end_to_end_castep_parser_and_ccpnc_magres_folder_dump(tmp_path: Path):
         '../upload/archive/opt_entry_1#/workflow2'
     )
     assert len(magres_archive.results.properties.spectroscopic.nmr_sites) == 1
+
+
+def _write_nmr_pair(tmp_path: Path, castep_text: str) -> Path:
+    nmr_dir = tmp_path / '02_nmr'
+    nmr_dir.mkdir()
+    (nmr_dir / 'si.castep').write_text(castep_text, encoding='utf-8')
+    magres_file = nmr_dir / 'si.magres'
+    magres_file.write_text(_SI_MAGRES, encoding='utf-8')
+    return magres_file
+
+
+def _parse_magres_with_companion(magres_file: Path) -> EntryArchive:
+    archive = EntryArchive(
+        metadata=EntryMetadata(mainfile='02_nmr/si.magres', domain='dft')
+    )
+    CCPNCMagresParser().parse(str(magres_file), archive, LOGGER)
+    return archive
+
+
+@pytest.mark.integration
+def test_same_stem_castep_with_different_polymorph_is_not_merged(tmp_path: Path):
+    polymorph = _SI_NMR_CASTEP.replace(
+        '0.250000   0.250000   0.250000',
+        '0.500000   0.000000   0.500000',
+    )
+    assert polymorph != _SI_NMR_CASTEP
+    magres_file = _write_nmr_pair(tmp_path, polymorph)
+    archive = _parse_magres_with_companion(magres_file)
+
+    assert archive.workflow2.name != 'NMR'
+    for out in archive.data.outputs:
+        assert all(
+            te.value.to('eV').magnitude != pytest.approx(-105.5)
+            for te in out.total_energies
+        )
+
+
+@pytest.mark.integration
+def test_same_stem_castep_with_different_volume_is_not_merged(tmp_path: Path):
+    other_volume = _SI_NMR_CASTEP.replace('5.4300000', '4.0000000').replace(
+        '5.430000', '4.000000'
+    )
+    magres_file = _write_nmr_pair(tmp_path, other_volume)
+    archive = _parse_magres_with_companion(magres_file)
+
+    assert archive.workflow2.name != 'NMR'
+
+
+def _sim_with_forces(
+    symbols: list[str],
+    frac: list[list[float]],
+    forces: list[list[float]] | None = None,
+) -> Simulation:
+    lattice = np.eye(3) * 10.0
+    ms = ModelSystem(is_representative=True)
+    for symbol in symbols:
+        ms.particle_states.append(AtomState(chemical_symbol=symbol))
+    ms.positions = (np.asarray(frac, dtype=float) @ lattice) * ureg.angstrom
+    ms.lattice_vectors = lattice * ureg.angstrom
+    ms.periodic_boundary_conditions = [True, True, True]
+    out = Outputs(model_system_ref=ms)
+    if forces is not None:
+        out.total_forces.append(
+            TotalForce(value=np.asarray(forces, dtype=float) * ureg.eV / ureg.angstrom)
+        )
+    sim = Simulation(program=Program(name='CASTEP', version='24.1'))
+    sim.model_system = [ms]
+    sim.outputs = [out]
+    return sim
+
+
+@pytest.mark.unit
+def test_total_forces_permuted_to_magres_order_for_non_alphabetical_elements():
+    # CASTEP order C, H, O; magres order H, C, O (not alphabetical).
+    castep_sim = _sim_with_forces(
+        ['C', 'H', 'O'],
+        [[0.5, 0.5, 0.0], [0.1, 0.0, 0.0], [0.2, 0.7, 0.3]],
+        forces=[[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]],
+    )
+    magres_sim = _sim_with_forces(
+        ['H', 'C', 'O'],
+        [[0.1, 0.0, 0.0], [0.5, 0.5, 0.0], [0.2, 0.7, 0.3]],
+    )
+    perm = align_atom_indices(castep_sim, 0, magres_sim, 0)
+    assert perm == [1, 0, 2]
+
+    target = Outputs()
+    CCPNCMagresParser._merge_castep_outputs(target, castep_sim.outputs[0], perm)
+    merged = target.total_forces[0].value.to('eV/angstrom').magnitude
+    np.testing.assert_allclose(
+        merged, [[0.0, 2.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 3.0]]
+    )
+
+
+@pytest.mark.unit
+def test_total_forces_skipped_when_atoms_cannot_be_aligned():
+    castep_sim = _sim_with_forces(
+        ['C', 'H'],
+        [[0.5, 0.5, 0.0], [0.1, 0.0, 0.0]],
+        forces=[[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+    )
+    target = Outputs()
+    CCPNCMagresParser._merge_castep_outputs(target, castep_sim.outputs[0], None)
+    assert target.total_forces == []
+
+
+@pytest.mark.integration
+def test_symlinked_companion_castep_is_not_merged(tmp_path: Path):
+    real = tmp_path / 'elsewhere.castep'
+    real.write_text(_SI_NMR_CASTEP, encoding='utf-8')
+    nmr_dir = tmp_path / '02_nmr'
+    nmr_dir.mkdir()
+    (nmr_dir / 'si.castep').symlink_to(real)
+    magres_file = nmr_dir / 'si.magres'
+    magres_file.write_text(_SI_MAGRES, encoding='utf-8')
+
+    archive = _parse_magres_with_companion(magres_file)
+    assert archive.workflow2.name != 'NMR'

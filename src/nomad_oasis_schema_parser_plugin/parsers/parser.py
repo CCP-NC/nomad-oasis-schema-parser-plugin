@@ -36,6 +36,10 @@ from nomad_nmr_schema.schema_packages.schema_package import (
 
 # Import the original magres parser and NMR schema components
 from nomad_parser_magres.parsers.parser import MagresParser
+from nomad_parser_magres.parsers.workflow import (
+    align_atom_indices,
+    structures_match,
+)
 
 # from nomad_parser_magres.parsers.parser import MagresParser
 from nomad_simulations.schema_packages.general import Program
@@ -69,6 +73,17 @@ from nomad_oasis_schema_parser_plugin.schema_packages.schema_package import (
 configuration = config.get_plugin_entry_point(
     'nomad_oasis_schema_parser_plugin.parsers:ccpnc_parser_entry_point'
 )
+
+
+def _copy_missing_masses(magres_sys, castep_sys) -> None:
+    mass_by_sym = {
+        ps.chemical_symbol: ps.mass
+        for ps in (castep_sys.particle_states or [])
+        if getattr(ps, 'mass', None) is not None
+    }
+    for ps in magres_sys.particle_states or []:
+        if getattr(ps, 'mass', None) is None and ps.chemical_symbol in mass_by_sym:
+            ps.mass = mass_by_sym[ps.chemical_symbol]
 
 
 class CCPNCMagresParser(MagresParser):
@@ -824,9 +839,7 @@ class CCPNCMagresParser(MagresParser):
         self.link_companion_workflows(logger=logger)
 
     @staticmethod
-    def _merge_castep_method_settings(
-        target_dft, source_dft, magres_sys
-    ) -> None:
+    def _merge_castep_method_settings(target_dft, source_dft, magres_sys) -> None:
         from nomad_simulations.schema_packages.basis_set import BasisSetContainer
         from nomad_simulations.schema_packages.numerical_settings import (
             KSpace,
@@ -875,7 +888,7 @@ class CCPNCMagresParser(MagresParser):
                 target_dft.numerical_settings.append(pp)
 
     @staticmethod
-    def _merge_castep_outputs(target_out, source_out) -> None:
+    def _merge_castep_outputs(target_out, source_out, force_perm=None) -> None:
         if source_out.scf_steps is not None and target_out.scf_steps is None:
             target_out.scf_steps = source_out.scf_steps.m_copy(deep=True)
         for attr in (
@@ -886,9 +899,52 @@ class CCPNCMagresParser(MagresParser):
         ):
             src_items = getattr(source_out, attr, None) or []
             dst_list = getattr(target_out, attr, None)
-            if src_items and dst_list is not None and len(dst_list) == 0:
-                for item in src_items:
+            if not src_items or dst_list is None or len(dst_list) != 0:
+                continue
+            for item in src_items:
+                if attr == 'total_forces':
+                    # CASTEP order -> magres order; never attach scrambled forces.
+                    if force_perm is None:
+                        continue
+                    copied = item.m_copy(deep=True)
+                    copied.value = item.value[np.asarray(force_perm)]
+                    dst_list.append(copied)
+                else:
                     dst_list.append(item.m_copy(deep=True))
+
+    @staticmethod
+    def _companion_matches_entry(
+        castep_sim: Simulation,
+        simulation: Simulation,
+        castep_path: str,
+        logger: 'BoundLogger',
+    ) -> bool:
+        """Composition and periodic structure must both match before merging."""
+        from collections import Counter
+
+        magres_sys = simulation.model_system[0] if simulation.model_system else None
+        castep_sys = castep_sim.model_system[0] if castep_sim.model_system else None
+        if magres_sys is not None and castep_sys is not None:
+            magres_syms = Counter(
+                ps.chemical_symbol for ps in (magres_sys.particle_states or [])
+            )
+            castep_syms = Counter(
+                ps.chemical_symbol for ps in (castep_sys.particle_states or [])
+            )
+            if magres_syms and castep_syms and magres_syms != castep_syms:
+                logger.warning(
+                    f'Skipping companion {castep_path}: composition mismatch '
+                    f'({dict(castep_syms)} vs {dict(magres_syms)})'
+                )
+                return False
+
+        if not structures_match(castep_sim, 0, simulation, 0):
+            logger.warning(
+                f'Skipping companion {castep_path}: structure does not match '
+                'the magres entry (different cell or atomic positions)'
+            )
+            return False
+        return True
 
     def _merge_companion_castep_provenance(
         self,
@@ -898,10 +954,11 @@ class CCPNCMagresParser(MagresParser):
     ) -> bool:
         """Merge DFT provenance from a same-stem NMR `<stem>.castep` file into
         `simulation` so a single CASTEP NMR run produces one unified NOMAD entry."""
-        from collections import Counter
-
         stem, _ = os.path.splitext(self.mainfile)
         castep_path = f'{stem}.castep'
+        if os.path.islink(castep_path):
+            logger.warning(f'Ignoring symlinked companion CASTEP file {castep_path}')
+            return False
         if not os.path.isfile(castep_path):
             return False
 
@@ -922,33 +979,21 @@ class CCPNCMagresParser(MagresParser):
 
         castep_sim, castep_wf, _ = parsed
 
+        if not self._companion_matches_entry(
+            castep_sim, simulation, castep_path, logger
+        ):
+            return False
+
         magres_sys = simulation.model_system[0] if simulation.model_system else None
         castep_sys = castep_sim.model_system[0] if castep_sim.model_system else None
+        force_perm = align_atom_indices(castep_sim, 0, simulation, 0)
+        if force_perm is None:
+            logger.warning(
+                f'Could not align atoms of companion {castep_path} with the magres '
+                'entry; total forces will not be merged'
+            )
         if magres_sys is not None and castep_sys is not None:
-            magres_syms = Counter(
-                ps.chemical_symbol for ps in (magres_sys.particle_states or [])
-            )
-            castep_syms = Counter(
-                ps.chemical_symbol for ps in (castep_sys.particle_states or [])
-            )
-            if magres_syms and castep_syms and magres_syms != castep_syms:
-                logger.warning(
-                    f'Skipping companion {castep_path}: composition mismatch '
-                    f'({dict(castep_syms)} vs {dict(magres_syms)})'
-                )
-                return False
-
-            mass_by_sym = {
-                ps.chemical_symbol: ps.mass
-                for ps in (castep_sys.particle_states or [])
-                if getattr(ps, 'mass', None) is not None
-            }
-            for ps in magres_sys.particle_states or []:
-                if (
-                    getattr(ps, 'mass', None) is None
-                    and ps.chemical_symbol in mass_by_sym
-                ):
-                    ps.mass = mass_by_sym[ps.chemical_symbol]
+            _copy_missing_masses(magres_sys, castep_sys)
 
         if (
             simulation.program is not None
@@ -964,7 +1009,9 @@ class CCPNCMagresParser(MagresParser):
             )
 
         if simulation.outputs and castep_sim.outputs:
-            self._merge_castep_outputs(simulation.outputs[0], castep_sim.outputs[0])
+            self._merge_castep_outputs(
+                simulation.outputs[0], castep_sim.outputs[0], force_perm
+            )
 
         if castep_wf is not None:
             archive.workflow2 = castep_wf.m_copy(deep=True)
