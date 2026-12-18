@@ -148,12 +148,27 @@ def test_normalizer_populates_nested_nmr_sites():
     cq_mhz = first_site.efg_cq.to('MHz').magnitude
     assert cq_mhz == pytest.approx(0.23496477815245767 * 2.86 * vzz_au, abs=1e-5)
 
-    # Pre-populated atom_types should survive re-normalization
-    first_site.atom_types = ['aromatic_H']
+    # Pre-populated chemical_group and atom_types on a multiplicity > 1 site must
+    # survive re-normalization without splitting symmetry-equivalent sites, and
+    # roll up into entry-level chemical_groups.
+    orig_site_count = len(nmr_sites)
+    orig_mult = int(first_site.multiplicity)
+    assert orig_mult > 1
+    first_site.chemical_group = 'benzene'
+    first_site.atom_types = ['aromatic_H', 'aromatic']
     normalizer._populate_nmr_sites(archive, logger)
-    assert list(archive.results.properties.spectroscopic.nmr_sites[0].atom_types) == [
-        'aromatic_H'
-    ]
+
+    spec = archive.results.properties.spectroscopic
+    assert len(spec.nmr_sites) == orig_site_count
+    assert int(spec.nmr_sites[0].multiplicity) == orig_mult
+    assert spec.nmr_sites[0].chemical_group == 'benzene'
+    assert sorted(spec.nmr_sites[0].atom_types) == ['aromatic', 'aromatic_H']
+    assert list(spec.chemical_groups) == ['benzene']
+
+    # Clearing chemical_group and re-normalizing must clear stale chemical_groups
+    spec.nmr_sites[0].chemical_group = None
+    normalizer._populate_nmr_sites(archive, logger)
+    assert not spec.chemical_groups
 
 
 def test_auto_computed_material_properties_without_json():

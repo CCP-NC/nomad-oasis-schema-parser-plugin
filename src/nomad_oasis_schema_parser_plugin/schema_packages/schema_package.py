@@ -245,7 +245,7 @@ class NMRSite(MSection):
         shape=['*'],
         description=(
             'Normalized chemical-environment / atom-role tags assigned to this atomic '
-            "site (e.g. 'C_benzene', 'Cp_alkane', 'OE_carboxylic', 'aromatic')."
+            "site (e.g. 'aromatic_C', 'methyl_C', 'carboxyl_O', 'aromatic')."
         ),
         a_elasticsearch=Elasticsearch(),
     )
@@ -343,7 +343,9 @@ class SpectroscopicPropertiesExtension(BaseSpectroscopicProperties):
         shape=['*'],
         description=(
             'Unique chemical groups / functional groups present across atomic sites '
-            "in this entry (e.g. 'benzene', 'carboxylic', 'alkane', 'water')."
+            "in this entry (e.g. 'benzene', 'carboxylic', 'alkane', 'water'). "
+            'Downstream atom-typing normalizers running after CCPNCNormalizer should '
+            'also update this field when populating nmr_sites[].chemical_group.'
         ),
         a_elasticsearch=Elasticsearch(),
     )
