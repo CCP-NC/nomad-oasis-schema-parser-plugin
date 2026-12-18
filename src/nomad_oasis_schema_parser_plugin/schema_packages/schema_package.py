@@ -232,12 +232,20 @@ class NMRSite(MSection):
         ),
         a_elasticsearch=Elasticsearch(),
     )
+    chemical_group = Quantity(
+        type=str,
+        description=(
+            'Primary chemical group / functional group assigned to this atomic site '
+            "(e.g. 'benzene', 'carboxylic', 'alkane', 'water')."
+        ),
+        a_elasticsearch=Elasticsearch(),
+    )
     atom_types = Quantity(
         type=str,
         shape=['*'],
         description=(
-            'Chemical-environment / atom-type tags assigned to this atomic site '
-            '(e.g. functional groups or ring environments).'
+            'Normalized chemical-environment / atom-role tags assigned to this atomic '
+            "site (e.g. 'C_benzene', 'Cp_alkane', 'OE_carboxylic', 'aromatic')."
         ),
         a_elasticsearch=Elasticsearch(),
     )
@@ -326,9 +334,19 @@ class NMRSite(MSection):
 class SpectroscopicPropertiesExtension(BaseSpectroscopicProperties):
     """Extend NOMAD's static `results.properties.spectroscopic` section with
     a nested `nmr_sites` list so Elasticsearch indexes per-site NMR quantities
-    as true `nested` documents."""
+    as true `nested` documents, plus entry-level `chemical_groups`."""
 
     m_def = Section(extends_base_section=True)
+
+    chemical_groups = Quantity(
+        type=str,
+        shape=['*'],
+        description=(
+            'Unique chemical groups / functional groups present across atomic sites '
+            "in this entry (e.g. 'benzene', 'carboxylic', 'alkane', 'water')."
+        ),
+        a_elasticsearch=Elasticsearch(),
+    )
 
     nmr_sites = SubSection(
         sub_section=NMRSite.m_def,

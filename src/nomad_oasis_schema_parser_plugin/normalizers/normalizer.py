@@ -212,9 +212,11 @@ class CCPNCNormalizer(Normalizer):
 
     @classmethod
     def _sites_nmr_equivalent(cls, s1, s2) -> bool:
-        """Check whether two `NMRSite` records agree in element, atom_types, and
-        NMR tensor invariants within tight numerical tolerances."""
+        """Check whether two `NMRSite` records agree in element, chemical_group,
+        atom_types, and NMR tensor invariants within tight numerical tolerances."""
         if s1.element != s2.element:
+            return False
+        if s1.chemical_group != s2.chemical_group:
             return False
         if list(s1.atom_types or []) != list(s2.atom_types or []):
             return False
@@ -258,7 +260,11 @@ class CCPNCNormalizer(Normalizer):
         site.equivalent_atom_indices = [atom_index]
         site.multiplicity = 1
         if site.site_label and site.site_label in existing_atom_types:
-            site.atom_types = existing_atom_types[site.site_label]
+            prev_group, prev_types = existing_atom_types[site.site_label]
+            if prev_group:
+                site.chemical_group = prev_group
+            if prev_types:
+                site.atom_types = prev_types
 
         if ms is not None:
             site.magnetic_shielding_isotropy = getattr(ms, 'isotropy', None)
@@ -284,15 +290,21 @@ class CCPNCNormalizer(Normalizer):
         return site
 
     @staticmethod
-    def _get_existing_atom_types(archive: EntryArchive) -> dict[str, list[str]]:
-        """Collect any atom_types already populated on existing nmr_sites."""
-        existing: dict[str, list[str]] = {}
+    def _get_existing_atom_types(
+        archive: EntryArchive,
+    ) -> dict[str, tuple[str | None, list[str]]]:
+        """Collect any chemical_group and atom_types already populated on
+        existing nmr_sites."""
+        existing: dict[str, tuple[str | None, list[str]]] = {}
         spectroscopic = getattr(
             getattr(archive.results, 'properties', None), 'spectroscopic', None
         )
         for prev in getattr(spectroscopic, 'nmr_sites', None) or []:
-            if prev.site_label and prev.atom_types:
-                existing[prev.site_label] = list(prev.atom_types)
+            if prev.site_label and (prev.chemical_group or prev.atom_types):
+                existing[prev.site_label] = (
+                    prev.chemical_group,
+                    list(prev.atom_types or []),
+                )
         return existing
 
     @classmethod
@@ -321,6 +333,16 @@ class CCPNCNormalizer(Normalizer):
                 rep_site.multiplicity = len(indices)
                 nmr_sites.append(rep_site)
         return nmr_sites
+
+    @staticmethod
+    def _ensure_spectroscopic(archive: EntryArchive):
+        if archive.results is None:
+            archive.results = Results()
+        if archive.results.properties is None:
+            archive.results.properties = Properties()
+        if archive.results.properties.spectroscopic is None:
+            archive.results.properties.spectroscopic = SpectroscopicProperties()
+        return archive.results.properties.spectroscopic
 
     def _populate_nmr_sites(self, archive: EntryArchive, logger) -> None:
         """Populate `results.properties.spectroscopic.nmr_sites` with one nested
@@ -381,14 +403,13 @@ class CCPNCNormalizer(Normalizer):
 
         nmr_sites = self._group_equivalent_sites(raw_sites)
 
-        if archive.results is None:
-            archive.results = Results()
-        if archive.results.properties is None:
-            archive.results.properties = Properties()
-        if archive.results.properties.spectroscopic is None:
-            archive.results.properties.spectroscopic = SpectroscopicProperties()
-
-        archive.results.properties.spectroscopic.nmr_sites = nmr_sites
+        spectroscopic = self._ensure_spectroscopic(archive)
+        spectroscopic.nmr_sites = nmr_sites
+        unique_groups = sorted(
+            {s.chemical_group for s in nmr_sites if getattr(s, 'chemical_group', None)}
+        )
+        if unique_groups:
+            spectroscopic.chemical_groups = unique_groups
         logger.info(
             f'Successfully populated results.properties.spectroscopic.nmr_sites '
             f'with {len(nmr_sites)} unique sites (from {len(raw_sites)} atoms).'
