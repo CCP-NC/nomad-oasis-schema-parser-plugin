@@ -106,8 +106,114 @@ class CCPNCNormalizer(Normalizer):
             logger.info('Metadata already present, skipping ELN synchronization')
 
     @staticmethod
-    def _build_nmr_site(atom, ms, efg, existing_atom_types, nmr_site_cls):
-        """Build one `NMRSite` record merging MS, EFG, and any atom_types."""
+    def _to_magnitude(val, unit: str | None = None) -> float | None:
+        """Convert a pint Quantity or numeric value to a plain float (in `unit` if given)."""
+        if val is None:
+            return None
+        if hasattr(val, 'to') and unit is not None:
+            try:
+                return float(val.to(unit).magnitude)
+            except Exception:
+                pass
+        if hasattr(val, 'magnitude'):
+            return float(val.magnitude)
+        return float(val)
+
+    @staticmethod
+    def _get_equivalent_atom_ids(model_system, logger=None) -> list[int] | None:
+        """Return crystallographic equivalent-atom group IDs from spglib, or None
+        if symmetry analysis is not applicable (e.g. non-periodic or missing cell)."""
+        try:
+            import numpy as np
+            import spglib
+            from ase.data import atomic_numbers
+
+            positions = getattr(model_system, 'positions', None)
+            lattice = getattr(model_system, 'lattice_vectors', None)
+            pbc = getattr(model_system, 'periodic_boundary_conditions', None)
+            particle_states = getattr(model_system, 'particle_states', None)
+            if (
+                positions is None
+                or lattice is None
+                or not particle_states
+                or (pbc is not None and not any(pbc))
+            ):
+                return None
+
+            pos_ang = np.asarray(
+                positions.to('angstrom').magnitude
+                if hasattr(positions, 'to')
+                else positions,
+                dtype=float,
+            )
+            cell_ang = np.asarray(
+                lattice.to('angstrom').magnitude
+                if hasattr(lattice, 'to')
+                else lattice,
+                dtype=float,
+            )
+            if cell_ang.shape != (3, 3) or abs(np.linalg.det(cell_ang)) < 1e-6:
+                return None
+
+            numbers = [
+                atomic_numbers.get(getattr(a, 'chemical_symbol', ''), 0)
+                for a in particle_states
+            ]
+            if any(z == 0 for z in numbers) or len(numbers) != len(pos_ang):
+                return None
+
+            scaled_pos = np.linalg.solve(cell_ang.T, pos_ang.T).T
+            dataset = spglib.get_symmetry_dataset(
+                (cell_ang, scaled_pos, numbers), symprec=1e-2
+            )
+            if dataset is None:
+                return None
+            equiv = (
+                dataset.equivalent_atoms
+                if hasattr(dataset, 'equivalent_atoms')
+                else dataset['equivalent_atoms']
+            )
+            return [int(x) for x in equiv]
+        except Exception as exc:
+            if logger is not None:
+                logger.debug(f'Skipping NMR site symmetry deduplication: {exc}')
+            return None
+
+    @classmethod
+    def _sites_nmr_equivalent(cls, s1, s2) -> bool:
+        """Check whether two `NMRSite` records agree in element, atom_types, and
+        NMR tensor invariants within tight numerical tolerances."""
+        if s1.element != s2.element:
+            return False
+        if list(s1.atom_types or []) != list(s2.atom_types or []):
+            return False
+
+        checks = (
+            ('magnetic_shielding_isotropy', 'ppm', 0.05),
+            ('magnetic_shielding_span', 'ppm', 0.1),
+            ('efg_vzz', 'a_u_efg', 1e-3),
+            ('efg_asymmetry', None, 1e-2),
+        )
+        for attr, unit, tol in checks:
+            v1 = cls._to_magnitude(getattr(s1, attr, None), unit)
+            v2 = cls._to_magnitude(getattr(s2, attr, None), unit)
+            if (v1 is None) != (v2 is None):
+                return False
+            if v1 is not None and v2 is not None and abs(v1 - v2) > tol:
+                return False
+        return True
+
+    @classmethod
+    def _build_nmr_site(
+        cls, atom, atom_index: int, ms, efg, existing_atom_types, nmr_site_cls
+    ):
+        """Build one `NMRSite` record merging MS, EFG, default Cq, and any atom_types."""
+        from nomad.units import ureg
+
+        from nomad_oasis_schema_parser_plugin.normalizers.nmr_isotopes import (
+            compute_default_cq_mhz,
+        )
+
         chemical_symbol = getattr(atom, 'chemical_symbol', None)
         if chemical_symbol is None:
             return None
@@ -115,6 +221,9 @@ class CCPNCNormalizer(Normalizer):
         site = nmr_site_cls()
         site.element = chemical_symbol
         site.site_label = getattr(atom, 'label', None)
+        site.atom_index = atom_index
+        site.equivalent_atom_indices = [atom_index]
+        site.multiplicity = 1
         if site.site_label and site.site_label in existing_atom_types:
             site.atom_types = existing_atom_types[site.site_label]
 
@@ -129,8 +238,15 @@ class CCPNCNormalizer(Normalizer):
             site.magnetic_shielding_skew = getattr(ms, 'skew', None)
 
         if efg is not None:
-            site.efg_vzz = getattr(efg, 'Vzz', None)
+            vzz = getattr(efg, 'Vzz', None)
+            site.efg_vzz = vzz
             site.efg_asymmetry = getattr(efg, 'asymmetry', None)
+            vzz_au = cls._to_magnitude(vzz, 'a_u_efg')
+            cq_result = compute_default_cq_mhz(chemical_symbol, vzz_au)
+            if cq_result is not None:
+                cq_mhz, iso_label = cq_result
+                site.efg_cq = cq_mhz * ureg('MHz')
+                site.efg_cq_isotope = iso_label
 
         return site
 
@@ -148,8 +264,8 @@ class CCPNCNormalizer(Normalizer):
 
     def _populate_nmr_sites(self, archive: EntryArchive, logger) -> None:
         """Populate `results.properties.spectroscopic.nmr_sites` with one nested
-        `NMRSite` record per atomic site combining magnetic shielding and EFG
-        invariants."""
+        `NMRSite` record per symmetry- and NMR-inequivalent atomic site combining
+        magnetic shielding, EFG invariants, default-isotope Cq, and multiplicity."""
         outputs = getattr(archive.data, 'outputs', None) or []
         model_systems = getattr(archive.data, 'model_system', None) or []
         if not outputs or not model_systems:
@@ -190,19 +306,47 @@ class CCPNCNormalizer(Normalizer):
         )
 
         existing_atom_types = self._get_existing_atom_types(archive)
-        nmr_sites: list[NMRSite] = []
-        for atom in particle_states:
+        equiv_ids = self._get_equivalent_atom_ids(model_systems[0], logger=logger)
+
+        raw_sites: list[tuple[int, int, NMRSite]] = []
+        for idx, atom in enumerate(particle_states):
             ms = ms_by_atom.get(id(atom))
             efg = efg_by_atom.get(id(atom))
             if ms is None and efg is None:
                 continue
-            site = self._build_nmr_site(atom, ms, efg, existing_atom_types, NMRSite)
+            site = self._build_nmr_site(
+                atom, idx, ms, efg, existing_atom_types, NMRSite
+            )
             if site is not None:
-                nmr_sites.append(site)
+                eq_id = equiv_ids[idx] if equiv_ids is not None else idx
+                raw_sites.append((idx, eq_id, site))
 
-        if not nmr_sites:
+        if not raw_sites:
             logger.warning('No valid NMR site records to populate.')
             return
+
+        # Group by crystallographic equivalence class, sub-splitting if NMR tensors differ
+        grouped_by_eq: dict[int, list[list[tuple[int, NMRSite]]]] = {}
+        for idx, eq_id, site in raw_sites:
+            clusters = grouped_by_eq.setdefault(eq_id, [])
+            placed = False
+            for cluster in clusters:
+                if self._sites_nmr_equivalent(cluster[0][1], site):
+                    cluster.append((idx, site))
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([(idx, site)])
+
+        nmr_sites: list[NMRSite] = []
+        for clusters in grouped_by_eq.values():
+            for cluster in clusters:
+                rep_idx, rep_site = cluster[0]
+                indices = [i for i, _ in cluster]
+                rep_site.atom_index = rep_idx
+                rep_site.equivalent_atom_indices = indices
+                rep_site.multiplicity = len(indices)
+                nmr_sites.append(rep_site)
 
         if archive.results is None:
             archive.results = Results()
@@ -214,7 +358,7 @@ class CCPNCNormalizer(Normalizer):
         archive.results.properties.spectroscopic.nmr_sites = nmr_sites
         logger.info(
             f'Successfully populated results.properties.spectroscopic.nmr_sites '
-            f'with {len(nmr_sites)} sites.'
+            f'with {len(nmr_sites)} unique sites (from {len(raw_sites)} atoms).'
         )
 
     def _analyze_symmetry(self, ase_atoms, logger=None):

@@ -206,6 +206,31 @@ class NMRSite(MSection):
         description=_SITE_LABEL_DESCRIPTION,
         a_elasticsearch=Elasticsearch(),
     )
+    atom_index = Quantity(
+        type=np.int32,
+        description=(
+            '0-based index of the representative atom in model_system[0].particle_states '
+            '(used for highlighting matched sites in 3D viewers).'
+        ),
+        a_elasticsearch=Elasticsearch(),
+    )
+    equivalent_atom_indices = Quantity(
+        type=np.int32,
+        shape=['*'],
+        description=(
+            'All 0-based atom indices in model_system[0].particle_states that are '
+            'symmetry- and NMR-equivalent to this site.'
+        ),
+        a_elasticsearch=Elasticsearch(),
+    )
+    multiplicity = Quantity(
+        type=np.int32,
+        description=(
+            'Number of symmetry-equivalent atomic sites in the unit cell represented '
+            'by this record.'
+        ),
+        a_elasticsearch=Elasticsearch(),
+    )
     atom_types = Quantity(
         type=str,
         shape=['*'],
@@ -270,6 +295,24 @@ class NMRSite(MSection):
             'Largest principal component (Vzz) of the electric field gradient tensor.'
         ),
         a_elasticsearch=Elasticsearch(metrics={'min': 'min', 'max': 'max'}),
+    )
+    efg_cq = Quantity(
+        type=np.float64,
+        unit='MHz',
+        a_eln=dict(defaultDisplayUnit='MHz'),
+        description=(
+            'Quadrupole coupling constant Cq = e*Q*Vzz/h computed using the default '
+            'quadrupolar NMR isotope for this element.'
+        ),
+        a_elasticsearch=Elasticsearch(),
+    )
+    efg_cq_isotope = Quantity(
+        type=str,
+        description=(
+            'Default quadrupolar NMR isotope used to compute efg_cq '
+            "(e.g. '2H', '11B', '14N', '17O', '23Na', '27Al')."
+        ),
+        a_elasticsearch=Elasticsearch(),
     )
     efg_asymmetry = Quantity(
         type=np.float64,

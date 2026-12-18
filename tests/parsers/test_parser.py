@@ -124,6 +124,10 @@ def test_normalizer_populates_nested_nmr_sites():
 
     first_site = nmr_sites[0]
     assert first_site.element == 'H'
+    assert first_site.atom_index is not None
+    assert first_site.multiplicity >= 1
+    assert len(first_site.equivalent_atom_indices) == first_site.multiplicity
+    assert first_site.atom_index == first_site.equivalent_atom_indices[0]
     assert first_site.magnetic_shielding_isotropy is not None
     assert first_site.magnetic_shielding_anisotropy is not None
     assert first_site.magnetic_shielding_asymmetry is not None
@@ -131,6 +135,17 @@ def test_normalizer_populates_nested_nmr_sites():
     assert first_site.magnetic_shielding_skew is not None
     assert first_site.efg_vzz is not None
     assert first_site.efg_asymmetry is not None
+    assert first_site.efg_cq is not None
+    assert first_site.efg_cq_isotope == '2H'
+
+    # Total multiplicity across unique sites must equal total atoms with NMR data
+    n_atoms = len(archive.data.model_system[0].particle_states)
+    assert sum(int(s.multiplicity) for s in nmr_sites) == n_atoms
+
+    # Verify Cq = 0.23496477815245767 * Q(2H=2.86 mb) * Vzz(a.u.)
+    vzz_au = first_site.efg_vzz.to('a_u_efg').magnitude
+    cq_mhz = first_site.efg_cq.to('MHz').magnitude
+    assert abs(cq_mhz - (0.23496477815245767 * 2.86 * vzz_au)) < 1e-5
 
     # Pre-populated atom_types should survive re-normalization
     first_site.atom_types = ['aromatic_H']
